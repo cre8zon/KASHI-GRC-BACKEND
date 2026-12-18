@@ -56,6 +56,12 @@ public class SiteAssistantAdminController {
         return ApiResponse.success(service.unanswered(days, limit));
     }
 
+    @GetMapping("/status")
+    @Operation(summary = "What the assistant can answer from: pages, chunks, quarantined content, failed indexing")
+    public ApiResponse<Map<String, Object>> status() {
+        return ApiResponse.success(indexer.status());
+    }
+
     @GetMapping("/pages")
     @Operation(summary = "Website pages the assistant answers from")
     public ApiResponse<List<Map<String, Object>>> pages() {

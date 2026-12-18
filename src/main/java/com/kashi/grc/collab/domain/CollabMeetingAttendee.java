@@ -29,4 +29,11 @@ public class CollabMeetingAttendee extends TenantAwareEntity {
     /** NULL until recorded after the meeting. */
     @Column(name = "attended")
     private Boolean attended;
+
+    /** The invitee's answer: ACCEPTED | TENTATIVE | DECLINED. NULL = not answered yet. */
+    @Column(name = "response", length = 20)
+    private String response;
+
+    @Column(name = "responded_at")
+    private java.time.LocalDateTime respondedAt;
 }

@@ -314,17 +314,16 @@ public class NotificationService {
         String key = (entityType != null && entityId != null)
                 ? entityType + ":" + entityId : eventKey;
 
-        Runnable publish = () -> kafkaPublisher.publish(
-                KafkaTopics.NOTIFICATION_EMAIL, "NOTIFICATION_EMAIL_REQUESTED",
+        // Published straight away: KafkaEventPublisher.publish ITSELF holds the
+        // event until the transaction commits (and drops it on rollback), and it
+        // also covers the nested case — a notification sent from inside another
+        // after-commit hook. This method used to wrap the publish in its own
+        // afterCommit-only hook; registered during an after-commit round, such a
+        // hook is never called, so the email event was silently dropped — the
+        // API answered 200, the in-app notification appeared, and no email, no
+        // error and no email_log row followed.
+        kafkaPublisher.publish(KafkaTopics.NOTIFICATION_EMAIL, "NOTIFICATION_EMAIL_REQUESTED",
                 key, payload, tenantId, actorUserId);
-
-        if (TransactionSynchronizationManager.isSynchronizationActive()) {
-            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
-                @Override public void afterCommit() { publish.run(); }
-            });
-        } else {
-            publish.run();
-        }
     }
 
     // ══════════════════════ READ ══════════════════════════════════════════════

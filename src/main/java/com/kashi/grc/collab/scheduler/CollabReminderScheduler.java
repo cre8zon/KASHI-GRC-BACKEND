@@ -52,6 +52,9 @@ public class CollabReminderScheduler {
     private final PlatformTransactionManager transactionManager;
     /** Suspended organisations and people get no reminders — they cannot act on them. */
     private final com.kashi.grc.common.security.AccountAccessService accountAccess;
+    private final com.kashi.grc.collab.service.CollabMeetingService meetingService;
+    private final com.kashi.grc.collab.service.LiveKitService liveKit;
+    private final com.kashi.grc.common.time.TimeZoneService zones;
 
     @PersistenceContext
     private EntityManager em;
@@ -86,9 +89,12 @@ public class CollabReminderScheduler {
                 Set<Long> to = new LinkedHashSet<>();
                 if (m.getOrganizerId() != null) to.add(m.getOrganizerId());
                 to.addAll(people.getOrDefault(m.getId(), Set.of()));
-                String msg = "\"" + m.getTitle() + "\" starts at " + m.getStartsAt().format(TIME)
-                        + ("EMBEDDED".equals(m.getProvider()) ? " — join the call from here" : "");
+                // On each person's own clock ("14:00 IST" for one, "12:30 GST" for
+                // another) — never the server's UTC.
                 for (Long u : to) {
+                    String msg = "\"" + m.getTitle() + "\" starts at "
+                            + meetingService.at(m.getStartsAt(), "HH:mm", meetingService.zoneOfUser(u))
+                            + ("EMBEDDED".equals(m.getProvider()) ? " — join the call from here" : "");
                     if (send(u, m.getTenantId(), "COLLAB_MEETING_STARTING", msg, "COLLAB_MEETING", m.getId())) sent++;
                 }
             }
@@ -98,33 +104,115 @@ public class CollabReminderScheduler {
         }
     }
 
-    // ══════════════════════ DUE DATES ════════════════════════════════════════
+    // ══════════════════════ CALLS THAT HAVE ENDED ═══════════════════════════
 
-    @Scheduled(cron = "0 10 8 * * *")   // 08:10 daily
-    public void dueDates() {
-        LocalDate today = LocalDate.now();
-        LocalDate tomorrow = today.plusDays(1);
-        LocalDate yesterday = today.minusDays(1);
+    /**
+     * A call (Call now, a chat call, a room drop-in) is open-ended: it is on
+     * until the last person leaves. Every two minutes, calls that are still
+     * open and started more than two minutes ago are checked against the call
+     * server; an empty room stamps the call's end — which is what turns it from
+     * "Live · Join" into "Ended · 12 min" in chats and lists. If the call
+     * server cannot be asked, a call open for 12 hours is closed with no length.
+     */
+    @Scheduled(cron = "30 */2 * * * *")
+    public void closeFinishedCalls() {
+        if (!liveKit.enabled()) return;
         try {
-            planItems(tomorrow, yesterday);
+            LocalDateTime now = LocalDateTime.now();
+            List<CollabMeeting> open = em.createQuery("""
+                    SELECT m FROM CollabMeeting m
+                    WHERE m.isDeleted = false AND m.kind = 'CALL' AND m.endsAt IS NULL
+                      AND m.status <> :cancelled AND m.startsAt < :since
+                    """, CollabMeeting.class)
+                    .setParameter("cancelled", CollabMeeting.CANCELLED)
+                    .setParameter("since", now.minusMinutes(5))
+                    .setMaxResults(200)
+                    .getResultList();
+            if (open.isEmpty()) return;
+            List<String> refs = open.stream().map(m -> m.getRoomRef() != null ? m.getRoomRef()
+                    : "kashi-t" + m.getTenantId() + "-m" + m.getId()).distinct().toList();
+            // Everyone in each room — guests too. participants() lists only
+            // signed-in people, so a call where only guests were left looked
+            // empty and was closed under them.
+            Map<String, List<String>> live = new java.util.HashMap<>();
+            for (String r : refs) {
+                List<String> ids = liveKit.identities(r);
+                if (ids != null) live.put(r, ids);      // null = call server not reachable: unknown
+            }
+            TransactionTemplate tx = new TransactionTemplate(transactionManager);
+            int closed = 0;
+            for (CollabMeeting m : open) {
+                String ref = m.getRoomRef() != null ? m.getRoomRef() : "kashi-t" + m.getTenantId() + "-m" + m.getId();
+                List<String> in = live.get(ref);
+                // When it emptied is only known if this sweep was watching: it
+                // runs every two minutes, so "now" is right for a call that began
+                // today. A call older than 12 hours emptied while nobody looked
+                // (server down, first run after deploy) — stamping "now" made a
+                // 20 Nov room session read "Ended · 677 h". Its end is unknown,
+                // so it is recorded as unknown: ends_at = starts_at, which lists
+                // show as plain "Ended", with no made-up length.
+                boolean stale = m.getStartsAt().isBefore(now.minusHours(12));
+                LocalDateTime end;
+                if (in != null && in.isEmpty()) end = stale ? m.getStartsAt() : now;
+                else if (in == null && stale) end = m.getStartsAt();
+                else continue;
+                Integer n = tx.execute(t -> em.createQuery(
+                                "UPDATE CollabMeeting m SET m.endsAt = :end, m.status = :held WHERE m.id = :id AND m.endsAt IS NULL")
+                        .setParameter("end", end).setParameter("held", CollabMeeting.HELD).setParameter("id", m.getId())
+                        .executeUpdate());
+                if (n != null && n > 0) {
+                    closed++;
+                    // Not answered → missed calls. Only for a call that ended
+                    // just now: an old one found after downtime is history,
+                    // and "Missed call" weeks later is noise.
+                    if (!stale) {
+                        try { meetingService.callFinished(m.getId()); }
+                        catch (RuntimeException e) { log.warn("[COLLAB-CALLS] Missed-call check failed | meetingId={} | {}", m.getId(), e.getMessage()); }
+                    }
+                }
+            }
+            if (closed > 0) log.info("[COLLAB-CALLS] Calls ended | closed={} | checked={}", closed, open.size());
         } catch (Exception e) {
-            log.error("[COLLAB-REMINDER] Plan due-date sweep failed: {}", e.getMessage(), e);
-        }
-        try {
-            requests(tomorrow, yesterday);
-        } catch (Exception e) {
-            log.error("[COLLAB-REMINDER] Request due-date sweep failed: {}", e.getMessage(), e);
+            log.error("[COLLAB-CALLS] Call end sweep failed: {}", e.getMessage(), e);
         }
     }
 
-    private void planItems(LocalDate tomorrow, LocalDate yesterday) {
+    // ══════════════════════ DUE DATES ════════════════════════════════════════
+
+    /**
+     * 08:10 every morning — in each ORGANISATION's time zone. It used to be
+     * 08:10 on the server's clock (UTC): 13:40 in India, and "tomorrow" meant
+     * the UTC tomorrow. Now it runs hourly and takes the organisations where
+     * it is 8 o'clock, each with its own today.
+     */
+    @Scheduled(cron = "0 10 * * * *")
+    public void dueDates() {
+        for (com.kashi.grc.common.time.TimeZoneService.LocalHour h : zones.tenantsAtHour(8)) {
+            LocalDate tomorrow = h.today().plusDays(1);
+            LocalDate yesterday = h.today().minusDays(1);
+            try {
+                planItems(h.tenantId(), tomorrow, yesterday);
+            } catch (Exception e) {
+                log.error("[COLLAB-REMINDER] Plan due-date sweep failed | tenant={} | {}", h.tenantId(), e.getMessage(), e);
+            }
+            try {
+                requests(h.tenantId(), h.zone(), tomorrow, yesterday);
+            } catch (Exception e) {
+                log.error("[COLLAB-REMINDER] Request due-date sweep failed | tenant={} | {}", h.tenantId(), e.getMessage(), e);
+            }
+        }
+    }
+
+    private void planItems(Long tenantId, LocalDate tomorrow, LocalDate yesterday) {
         List<Object[]> rows = em.createQuery("""
                 SELECT i, w.name FROM CollabPlanItem i, CollabWorkspace w
                 WHERE w.id = i.workspaceId AND w.isDeleted = false AND w.status <> :archived
+                  AND i.tenantId = :tenant
                   AND i.isDeleted = false AND i.ownerUserId IS NOT NULL AND i.kind <> :phase
                   AND i.status <> :done AND i.plannedEnd IN (:tomorrow, :yesterday)
                 """, Object[].class)
                 .setParameter("archived", CollabWorkspace.ARCHIVED)
+                .setParameter("tenant", tenantId)
                 .setParameter("phase", CollabPlanItem.KIND_PHASE)
                 .setParameter("done", CollabPlanItem.DONE)
                 .setParameter("tomorrow", tomorrow)
@@ -142,28 +230,30 @@ public class CollabReminderScheduler {
         log.info("[COLLAB-REMINDER] Plan due dates | items={} | notifications={}", rows.size(), sent);
     }
 
-    private void requests(LocalDate tomorrow, LocalDate yesterday) {
+    private void requests(Long tenantId, java.time.ZoneId zone, LocalDate tomorrow, LocalDate yesterday) {
         List<Object[]> rows = em.createQuery("""
                 SELECT a, w.name FROM ActionItem a, CollabWorkspace w
-                WHERE a.entityType = :type AND w.id = a.entityId
+                WHERE a.entityType = :type AND w.id = a.entityId AND a.tenantId = :tenant
                   AND w.isDeleted = false AND w.status <> :archived
                   AND a.assignedTo IS NOT NULL AND a.status IN (:open, :working)
                   AND ((a.dueAt >= :tFrom AND a.dueAt < :tTo) OR (a.dueAt >= :yFrom AND a.dueAt < :yTo))
                 """, Object[].class)
                 .setParameter("type", ActionItem.EntityType.COLLAB_WORKSPACE)
+                .setParameter("tenant", tenantId)
                 .setParameter("archived", CollabWorkspace.ARCHIVED)
                 .setParameter("open", ActionItem.Status.OPEN)
                 .setParameter("working", ActionItem.Status.IN_PROGRESS)
-                .setParameter("tFrom", tomorrow.atStartOfDay())
-                .setParameter("tTo", tomorrow.plusDays(1).atStartOfDay())
-                .setParameter("yFrom", yesterday.atStartOfDay())
-                .setParameter("yTo", yesterday.plusDays(1).atStartOfDay())
+                // The organisation's days, as the UTC times the database stores.
+                .setParameter("tFrom", com.kashi.grc.common.time.TimeZoneService.startOfDayUtc(tomorrow, zone))
+                .setParameter("tTo", com.kashi.grc.common.time.TimeZoneService.startOfDayUtc(tomorrow.plusDays(1), zone))
+                .setParameter("yFrom", com.kashi.grc.common.time.TimeZoneService.startOfDayUtc(yesterday, zone))
+                .setParameter("yTo", com.kashi.grc.common.time.TimeZoneService.startOfDayUtc(yesterday.plusDays(1), zone))
                 .getResultList();
         int sent = 0;
         for (Object[] r : rows) {
             ActionItem a = (ActionItem) r[0];
             String ws = (String) r[1];
-            String msg = tomorrow.equals(a.getDueAt().toLocalDate())
+            String msg = !a.getDueAt().isBefore(com.kashi.grc.common.time.TimeZoneService.startOfDayUtc(tomorrow, zone))
                     ? "Request \"" + a.getTitle() + "\" in " + ws + " is due tomorrow"
                     : "Request \"" + a.getTitle() + "\" in " + ws + " was due yesterday";
             if (send(a.getAssignedTo(), a.getTenantId(), "COLLAB_REQUEST_DUE", msg, "COLLAB_WORKSPACE", a.getEntityId())) sent++;
@@ -194,4 +284,4 @@ public class CollabReminderScheduler {
             return false;
         }
     }
-}
+}

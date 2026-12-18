@@ -88,6 +88,15 @@ public class Tenant extends BaseEntity {
     @Column(name = "country", length = 2)
     private String country;
 
+    /**
+     * The organisation's own time zone (IANA, e.g. "Asia/Kolkata"). Used for
+     * people who have not set theirs, and for the morning reminders, which go
+     * out at 08:00 THERE rather than 08:00 on the server's clock (UTC).
+     * NULL = the platform default (app.default-time-zone). See TimeZoneService.
+     */
+    @Column(name = "time_zone", length = 40)
+    private String timeZone;
+
     // ── BILL-TO ──────────────────────────────────────────────────────────
     // Copied onto each invoice when it is issued, so editing these never
     // changes an invoice already sent.

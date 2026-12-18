@@ -26,8 +26,11 @@ import java.util.*;
  *
  *   Pages (product, pricing, frameworks, security…): pushed by the website's
  *     own tool after each deploy — tools/sync-assistant.mjs renders every
- *     built page and posts its text here. A page whose text has not changed
- *     is skipped; a full sync retires pages no longer on the site.
+ *     built page and posts its text here. Every page is handed to ingestion,
+ *     which itself skips text it has already indexed successfully (it checks
+ *     the stored chunks, not this table) — so a page whose indexing failed
+ *     once is retried on the next sync instead of being marked "unchanged"
+ *     for ever. A full sync retires pages no longer on the site.
  *   Posts (blog, glossary, resources): indexed from the content platform the
  *     moment they are published, and removed when unpublished.
  *
@@ -55,7 +58,7 @@ public class SiteAssistantIndexer {
         List<SyncPage> pages = req == null || req.pages() == null ? List.of() : req.pages();
         if (pages.size() > MAX_PAGES) pages = pages.subList(0, MAX_PAGES);
         String batch = "site-sync-" + System.currentTimeMillis();
-        int indexed = 0, unchanged = 0, skipped = 0;
+        int queued = 0, skipped = 0;
         Set<String> seen = new HashSet<>();
 
         for (SyncPage p : pages) {
@@ -67,12 +70,6 @@ public class SiteAssistantIndexer {
             String hash = IngestionService.sha256(title + "\n" + text);
 
             SiteChatSourcePage row = pageRepository.findByPath(path).orElse(null);
-            if (row != null && hash.equals(row.getContentHash()) && Boolean.TRUE.equals(row.getActive())) {
-                row.setSyncedAt(LocalDateTime.now());
-                pageRepository.save(row);
-                unchanged++;
-                continue;
-            }
             if (row == null) row = SiteChatSourcePage.builder().path(path).build();
             row.setTitle(title);
             row.setContentHash(hash);
@@ -83,7 +80,7 @@ public class SiteAssistantIndexer {
             ingestion.ingest(new IngestionService.IngestRequest(
                     ChunkSourceType.WEBSITE_PAGE, row.getId(), title, title + "\n\n" + text, false,
                     null, null, batch, Map.of("path", path)));
-            indexed++;
+            queued++;
         }
 
         int retired = 0;
@@ -97,14 +94,32 @@ public class SiteAssistantIndexer {
                 retired++;
             }
         }
-        log.info("[SITE-ASSISTANT] page sync | received={} indexed={} unchanged={} retired={} skipped={}",
-                pages.size(), indexed, unchanged, retired, skipped);
+        log.info("[SITE-ASSISTANT] page sync | received={} queued={} retired={} skipped={}",
+                pages.size(), queued, retired, skipped);
         Map<String, Object> m = new LinkedHashMap<>();
         m.put("received", pages.size());
-        m.put("indexed", indexed);
-        m.put("unchanged", unchanged);
+        // Queued for ingestion; unchanged pages cost nothing there (no embedding).
+        m.put("queued", queued);
         m.put("retired", retired);
         m.put("skipped", skipped);
+        return m;
+    }
+
+    /**
+     * What the assistant can actually answer from — the first thing to check
+     * when it says "I could not find information" to everything.
+     */
+    public Map<String, Object> status() {
+        Map<String, Object> m = new LinkedHashMap<>();
+        List<SiteChatSourcePage> active = pageRepository.findActive();
+        m.put("pages", active.size());
+        m.put("lastPageSync", active.stream().map(SiteChatSourcePage::getSyncedAt).filter(Objects::nonNull)
+                .max(Comparator.naturalOrder()).orElse(null));
+        m.put("pageChunks", pageRepository.countChunks(ChunkSourceType.WEBSITE_PAGE, false));
+        m.put("postChunks", pageRepository.countChunks(ChunkSourceType.WEBSITE_POST, false));
+        m.put("quarantinedChunks", pageRepository.countChunks(ChunkSourceType.WEBSITE_PAGE, true)
+                + pageRepository.countChunks(ChunkSourceType.WEBSITE_POST, true));
+        m.put("failedIndexing", pageRepository.recentFailedJobs(LocalDateTime.now().minusDays(7)));
         return m;
     }
 

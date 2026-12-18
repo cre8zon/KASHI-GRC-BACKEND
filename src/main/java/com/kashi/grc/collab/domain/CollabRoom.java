@@ -38,4 +38,12 @@ public class CollabRoom extends AuditableEntity {
     @Column(name = "archived", nullable = false)
     @lombok.Builder.Default
     private boolean archived = false;
+
+    /**
+     * The room's running notes — open items that carry from one session to the
+     * next (each session's own minutes stay on its meeting record). Any member
+     * of the room may edit them.
+     */
+    @Column(name = "notes", columnDefinition = "TEXT")
+    private String notes;
 }

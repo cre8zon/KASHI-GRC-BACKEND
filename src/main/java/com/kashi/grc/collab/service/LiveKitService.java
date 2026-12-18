@@ -196,6 +196,39 @@ public class LiveKitService {
         return out;
     }
 
+    /**
+     * Everyone in one room right now — people ("u12.ab3f") AND guests
+     * ("g7.c91d"), as their raw identities. Empty when the room is closed;
+     * null when the call server could not be asked (the caller must then not
+     * assume the room is empty).
+     */
+    public List<String> identities(String room) {
+        if (!enabled() || room == null) return null;
+        String base = url.replaceFirst("^wss://", "https://").replaceFirst("^ws://", "http://").replaceAll("/+$", "");
+        try {
+            Map<String, Object> grant = Map.of("room", room, "roomAdmin", true);
+            String token = sign(Map.of("sub", "kashigrc-server", "video", grant), 60);
+            HttpRequest req = HttpRequest.newBuilder(URI.create(base + "/twirp/livekit.RoomService/ListParticipants"))
+                    .timeout(Duration.ofSeconds(3))
+                    .header("Authorization", "Bearer " + token)
+                    .header("Content-Type", "application/json")
+                    .POST(HttpRequest.BodyPublishers.ofString(objectMapper.writeValueAsString(Map.of("room", room))))
+                    .build();
+            HttpResponse<String> res = HTTP.send(req, HttpResponse.BodyHandlers.ofString());
+            if (res.statusCode() == 404) return List.of();
+            if (res.statusCode() / 100 != 2) return null;
+            List<String> out = new ArrayList<>();
+            for (JsonNode p : objectMapper.readTree(res.body()).path("participants")) {
+                String id = p.path("identity").asText("");
+                if (!id.isEmpty()) out.add(id);
+            }
+            return out;
+        } catch (Exception e) {
+            log.debug("[LIVEKIT] Could not list participants of {}: {}", room, e.getMessage());
+            return null;
+        }
+    }
+
     // ── JWT (HS256) ───────────────────────────────────────────────────────────
 
     private String sign(Map<String, Object> claims, long ttl) {

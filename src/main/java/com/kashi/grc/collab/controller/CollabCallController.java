@@ -7,7 +7,9 @@ import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import lombok.RequiredArgsConstructor;
 import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PutMapping;
 import org.springframework.web.bind.annotation.PatchMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -67,6 +69,18 @@ public class CollabCallController {
         return ResponseEntity.ok(ApiResponse.success(service.callNow(body)));
     }
 
+    @PostMapping("/calls/{meetingId}/decline")
+    @Operation(summary = "Decline a call you are being rung for — the caller is told")
+    public ResponseEntity<ApiResponse<Map<String, Object>>> decline(@PathVariable Long meetingId) {
+        return ResponseEntity.ok(ApiResponse.success(service.decline(meetingId)));
+    }
+
+    @PostMapping("/calls/{meetingId}/left")
+    @Operation(summary = "Tell the server you left a call; it ends at once if nobody is left")
+    public ResponseEntity<ApiResponse<Map<String, Object>>> left(@PathVariable Long meetingId) {
+        return ResponseEntity.ok(ApiResponse.success(service.left(meetingId)));
+    }
+
     @PostMapping("/meetings/{id}/join")
     @Operation(summary = "Join a meeting's in-app call")
     public ResponseEntity<ApiResponse<Map<String, Object>>> joinMeeting(@PathVariable Long id) {
@@ -107,6 +121,24 @@ public class CollabCallController {
     @Operation(summary = "Join a standing room")
     public ResponseEntity<ApiResponse<Map<String, Object>>> joinRoom(@PathVariable Long id) {
         return ResponseEntity.ok(ApiResponse.success(service.joinRoom(id)));
+    }
+
+    @DeleteMapping("/rooms/{id}/schedule")
+    @Operation(summary = "Remove a room's standing schedule (its occurrences still to come)")
+    public ResponseEntity<ApiResponse<Map<String, Object>>> removeSchedule(@PathVariable Long id) {
+        return ResponseEntity.ok(ApiResponse.success(service.removeSchedule(id)));
+    }
+
+    @PutMapping("/rooms/{id}/notes")
+    @Operation(summary = "Save a room's running notes")
+    public ResponseEntity<ApiResponse<Map<String, Object>>> saveNotes(@PathVariable Long id, @RequestBody Map<String, Object> body) {
+        return ResponseEntity.ok(ApiResponse.success(service.saveNotes(id, body)));
+    }
+
+    @PostMapping("/calls/invite")
+    @Operation(summary = "Add people to a call: colleagues are rung, email addresses get the link")
+    public ResponseEntity<ApiResponse<Map<String, Object>>> invite(@RequestBody Map<String, Object> body) {
+        return ResponseEntity.ok(ApiResponse.success(links.invite(body)));
     }
 
     // ── call links & lobby ────────────────────────────────────────────────────

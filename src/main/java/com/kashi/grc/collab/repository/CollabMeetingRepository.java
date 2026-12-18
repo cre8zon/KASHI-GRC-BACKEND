@@ -9,7 +9,7 @@ import java.util.List;
 import java.util.Optional;
 
 @Repository
-public interface CollabMeetingRepository extends JpaRepository<CollabMeeting, Long> {
+public interface CollabMeetingRepository extends JpaRepository<CollabMeeting, Long>, CollabMeetingRepositoryCustom {
 
     Optional<CollabMeeting> findByIdAndTenantIdAndIsDeletedFalse(Long id, Long tenantId);
 

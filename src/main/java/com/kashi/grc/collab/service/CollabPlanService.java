@@ -105,6 +105,8 @@ public class CollabPlanService {
     private final UserRepository                  userRepository;
     private final NotificationService             notificationService;
     private final CollabPlanColumnsService        columnsService;
+    /** "Today" is the caller's today — at 02:00 in India it is not yesterday (UTC). */
+    private final com.kashi.grc.common.time.TimeZoneService zones;
 
     @PersistenceContext
     private EntityManager em;
@@ -129,7 +131,7 @@ public class CollabPlanService {
         out.put("workspaceId", ws.getId());
         out.put("canEditPlan", fullEdit);
         out.put("canEditColumns", access.canManage(c, ws));   // column layout is owner-only
-        out.put("today", LocalDate.now());
+        out.put("today", today(c));
         out.put("programmes", programmes.stream().map(p -> {
             Map<String, Object> m = new LinkedHashMap<>();
             m.put("id", p.getId());
@@ -203,7 +205,7 @@ public class CollabPlanService {
         Caller c = access.caller();
         List<CollabWorkspace> workspaces = access.visibleWorkspaces(c);
         Map<String, Object> out = new LinkedHashMap<>();
-        out.put("today", LocalDate.now());
+        out.put("today", today(c));
         if (workspaces.isEmpty()) { out.put("workspaces", List.of()); return out; }
 
         List<CollabPlanItem> linked = itemRepository.findByTenantIdAndLinkedEntityTypeAndLinkedEntityIdAndIsDeletedFalse(
@@ -248,7 +250,7 @@ public class CollabPlanService {
     @Transactional(readOnly = true)
     public Map<String, Object> myWeek() {
         Caller c = access.caller();
-        LocalDate today = LocalDate.now(), horizon = today.plusDays(14);
+        LocalDate today = today(c), horizon = today.plusDays(14);
         List<CollabWorkspace> workspaces = access.visibleWorkspaces(c).stream()
                 .filter(w -> CollabWorkspace.ACTIVE.equals(w.getStatus())).toList();
         List<Map<String, Object>> mine = new ArrayList<>(), milestones = new ArrayList<>();
@@ -398,7 +400,7 @@ public class CollabPlanService {
                 i.setStatus(st);
                 if (CollabPlanItem.DONE.equals(st)) {
                     i.setProgress(100);
-                    if (i.getActualEnd() == null) i.setActualEnd(LocalDate.now());
+                    if (i.getActualEnd() == null) i.setActualEnd(today(c));
                 } else if (i.getActualEnd() != null && !body.containsKey("actualEnd")) {
                     i.setActualEnd(null);
                 }
@@ -1132,5 +1134,10 @@ public class CollabPlanService {
 
     private static BusinessException bad(String code, String msg) {
         return new BusinessException(code, msg);
+    }
+
+    /** Today's date on the caller's clock (their zone, else their organisation's). */
+    private LocalDate today(Caller c) {
+        return LocalDate.now(zones.forUser(c.userId()));
     }
 }
