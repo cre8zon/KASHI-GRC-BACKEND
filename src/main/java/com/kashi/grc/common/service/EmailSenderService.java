@@ -17,8 +17,13 @@ import software.amazon.awssdk.core.SdkBytes;
 import software.amazon.awssdk.services.sesv2.SesV2Client;
 import software.amazon.awssdk.services.sesv2.model.*;
 
+import com.kashi.grc.common.domain.EmailLog;
+import com.kashi.grc.common.repository.EmailLogRepository;
+
 import java.io.ByteArrayOutputStream;
+import java.time.LocalDateTime;
 import java.util.Arrays;
+import java.util.UUID;
 import java.util.List;
 import java.util.Properties;
 import java.util.stream.Collectors;
@@ -45,6 +50,7 @@ import java.util.stream.Collectors;
 public class EmailSenderService {
 
     private final SesV2Client sesV2Client;
+    private final EmailLogRepository emailLogRepository;
 
     @Value("${app.mail.from}")
     private String emailFrom;
@@ -65,9 +71,7 @@ public class EmailSenderService {
                 throw new MailDeliveryException("No valid recipient email address found", null);
             }
 
-            String formattedFrom = StringUtils.hasText(emailFromName)
-                    ? String.format("%s <%s>", emailFromName, emailFrom)
-                    : emailFrom;
+            String formattedFrom = fromAddress().toString();
 
             Body bodyPayload;
             if ("text/html".equalsIgnoreCase(mimeType)) {
@@ -114,11 +118,7 @@ public class EmailSenderService {
             Session session = Session.getDefaultInstance(new Properties());
             MimeMessage mimeMessage = new MimeMessage(session);
 
-            if (StringUtils.hasText(emailFromName)) {
-                mimeMessage.setFrom(new InternetAddress(emailFrom, emailFromName));
-            } else {
-                mimeMessage.setFrom(new InternetAddress(emailFrom));
-            }
+            mimeMessage.setFrom(fromAddress());
 
             for (String recipient : recipients) {
                 mimeMessage.addRecipient(Message.RecipientType.TO, new InternetAddress(recipient));
@@ -171,6 +171,21 @@ public class EmailSenderService {
         }
     }
 
+    /**
+     * The sender. app.mail.from may be a bare address ("noreply@kashiguard.com")
+     * or already carry a name ("KashiGuard <noreply@kashiguard.com>" — as it
+     * does now). The old code wrapped it again when app.mail.from.name was set
+     * ("KashiGuard <KashiGuard <noreply@…>>"), which SES rejects for EVERY
+     * email; and passed "Name <addr>" as a bare address to MIME. Parsed once
+     * here, MIME-encoded, so both send paths get a valid From.
+     */
+    public InternetAddress fromAddress() throws java.io.UnsupportedEncodingException, jakarta.mail.internet.AddressException {
+        InternetAddress parsed = new InternetAddress(emailFrom.trim(), true);
+        String name = StringUtils.hasText(emailFromName) ? emailFromName.trim() : parsed.getPersonal();
+        return StringUtils.hasText(name) ? new InternetAddress(parsed.getAddress(), name, "UTF-8")
+                : new InternetAddress(parsed.getAddress());
+    }
+
     private List<String> parseRecipients(String email) {
         return Arrays.stream(email.split(","))
                 .map(String::trim)
@@ -187,12 +202,21 @@ public class EmailSenderService {
 
     // ── Legacy fire-and-forget (Kafka-disabled fallback) ─────────
 
+    //
+    // These used to log a failure and nothing else: the API had answered 200
+    // long before, so an email that never left looked exactly like one that
+    // did. Every outcome now lands in email_log (SENT, or FAILED with SES's
+    // own reason) like the Kafka path's sends, so "why didn't they get it?"
+    // has an answer in one query or on /v1/admin/email/diagnose.
+
     @Async
     public void sendMail(String subject, String body, String mimeType, String email) {
         try {
             sendMailSync(subject, body, mimeType, email);
+            record(email, subject, EmailLog.Status.SENT, null);
         } catch (MailDeliveryException e) {
             log.error("Failed to send email to {}: {}", email, e.getMessage(), e);
+            record(email, subject, EmailLog.Status.FAILED, e.getMessage());
         }
     }
 
@@ -201,8 +225,28 @@ public class EmailSenderService {
                                        String mimeType, DataSource attachment, String name) {
         try {
             sendMailWithAttachmentSync(email, subject, body, mimeType, attachment, name);
+            record(email, subject, EmailLog.Status.SENT, null);
         } catch (MailDeliveryException e) {
             log.error("Failed to send email with attachment to {}: {}", email, e.getMessage(), e);
+            record(email, subject, EmailLog.Status.FAILED, e.getMessage());
+        }
+    }
+
+    /** One email_log row for a direct (non-Kafka) send. Never throws. */
+    private void record(String to, String subject, EmailLog.Status status, String error) {
+        try {
+            emailLogRepository.save(EmailLog.builder()
+                    .eventId(UUID.randomUUID().toString())
+                    .recipient(to == null ? "unknown" : (to.length() > 320 ? to.substring(0, 320) : to))
+                    .templateName("direct")
+                    .subject(subject == null ? null : (subject.length() > 500 ? subject.substring(0, 500) : subject))
+                    .status(status)
+                    .errorMessage(error == null ? null : (error.length() > 1000 ? error.substring(0, 1000) : error))
+                    .attempts(1)
+                    .sentAt(status == EmailLog.Status.SENT ? LocalDateTime.now() : null)
+                    .build());
+        } catch (Exception e) {
+            log.warn("Could not write email_log for a direct send to {}: {}", to, e.getMessage());
         }
     }
 }
