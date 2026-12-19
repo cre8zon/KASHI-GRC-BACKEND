@@ -41,6 +41,7 @@ import java.time.Duration;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.*;
+import java.util.concurrent.*;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
@@ -109,24 +110,24 @@ public class SiteAssistantService {
     // Handover rules that never depend on the model.
     private static final Pattern WANTS_PERSON = Pattern.compile(
             "\\b(talk|speak|chat)\\s+(to|with)\\s+(a\\s+|an\\s+|the\\s+|someone|somebody|sales|support|your\\s+team|human|person|agent|representative)"
-            + "|\\b(human|real person|someone from|call me|contact me|get in touch|reach out to me|callback|call back)\\b",
+                    + "|\\b(human|real person|someone from|call me|contact me|get in touch|reach out to me|callback|call back)\\b",
             Pattern.CASE_INSENSITIVE);
     /** Asking to BOOK something with the team — not "how do demos work?". */
     private static final Pattern WANTS_MEETING = Pattern.compile(
             "\\b(book|schedule|arrange|set up|request)\\s+(me\\s+)?(a\\s+|an\\s+)?(demo|walkthrough|call|meeting)\\b"
-            + "|\\b(i|we)\\s+(would like|want|need|'d like)\\s+(a\\s+|an\\s+)?(demo|call|meeting)\\b",
+                    + "|\\b(i|we)\\s+(would like|want|need|'d like)\\s+(a\\s+|an\\s+)?(demo|call|meeting)\\b",
             Pattern.CASE_INSENSITIVE);
     /** Only the need, for pre-filling the handover form; never a reason to offer a person. */
     private static final Pattern MENTIONS_DEMO = Pattern.compile("\\b(demo|trial|walkthrough)\\b", Pattern.CASE_INSENSITIVE);
     private static final Pattern SALES_ONLY = Pattern.compile(
             "\\b(quote|quotation|discount|custom pric|negotiat|invoice|purchase order|procurement|rfp|rfq|tender|"
-            + "contract|msa|master services|dpa|data processing agreement|nda|terms of service|sla\\b|"
-            + "pen ?test|penetration test|security questionnaire|vendor assessment of kashiguard|soc ?2 report|iso certificate|"
-            + "reseller|resell|partner(ship)? programme|partner program)",
+                    + "contract|msa|master services|dpa|data processing agreement|nda|terms of service|sla\\b|"
+                    + "pen ?test|penetration test|security questionnaire|vendor assessment of kashiguard|soc ?2 report|iso certificate|"
+                    + "reseller|resell|partner(ship)? programme|partner program)",
             Pattern.CASE_INSENSITIVE);
     private static final Pattern SUPPORT = Pattern.compile(
             "\\b(can'?t|cannot|unable to)\\s+(log ?in|sign ?in|access)|\\b(password reset|forgot (my )?password|"
-            + "bug|error message|not working|is down|outage|my account|my tenant|our workspace)\\b",
+                    + "bug|error message|not working|is down|outage|my account|my tenant|our workspace)\\b",
             Pattern.CASE_INSENSITIVE);
     private static final Pattern AUDIT_FIRM = Pattern.compile(
             "\\b(audit firm|auditing firm|ca firm|chartered accountant|we are auditors|our audit practice)\\b",
@@ -154,6 +155,56 @@ public class SiteAssistantService {
 
     @Value("${kashi.site-assistant.daily-answer-cap:1500}")
     private long dailyAnswerCap;
+
+    /**
+     * The longest a visitor waits for an answer, search included. The widget
+     * gives up at 45 s and shows only "something went wrong", so the server
+     * must answer first — with the fallback text if the model is slow. Before
+     * this there was no limit: a stalled model (or Qdrant, or the embedding
+     * call) held the request until the widget timed out, and the visitor saw
+     * the assistant "thinking" and then nothing useful.
+     */
+    @Value("${kashi.site-assistant.answer-timeout-seconds:30}")
+    private int answerTimeoutSeconds;
+
+    /** Searching the website pages: a few hundred ms normally. */
+    private static final int RETRIEVE_TIMEOUT_SECONDS = 8;
+
+    /**
+     * Runs the slow steps so ask() can stop waiting for them. Bounded: a burst
+     * of visitors queues briefly, and beyond that is answered with the
+     * fallback rather than piling up threads. Daemon threads, so shutdown is
+     * never held by a stuck model call.
+     */
+    private final ExecutorService slowSteps = new ThreadPoolExecutor(2, 16, 60, TimeUnit.SECONDS,
+            new ArrayBlockingQueue<>(64), r -> {
+        Thread t = new Thread(r, "site-chat-ai");
+        t.setDaemon(true);
+        return t;
+    });
+
+    /** The task's result, or the timeout / failure as an exception. Cancels on timeout. */
+    private <T> T within(Callable<T> task, int seconds, String what) throws Exception {
+        Future<T> f;
+        try {
+            f = slowSteps.submit(task);
+        } catch (RejectedExecutionException busy) {
+            throw new TimeoutException(what + ": too many questions at once");
+        }
+        try {
+            return f.get(Math.max(1, seconds), TimeUnit.SECONDS);
+        } catch (TimeoutException te) {
+            f.cancel(true);
+            throw new TimeoutException(what + " took longer than " + seconds + "s");
+        } catch (ExecutionException ee) {
+            throw ee.getCause() instanceof Exception e ? e : ee;
+        }
+    }
+
+    @jakarta.annotation.PreDestroy
+    void stopSlowSteps() {
+        slowSteps.shutdownNow();
+    }
 
     // ══════════════════════ PUBLIC: ASK ═══════════════════════════════════════
 
@@ -234,7 +285,20 @@ public class SiteAssistantService {
         }
 
         // ── retrieve: the public website only ───────────────────────────────
-        RetrievalService.RetrievalResult rag = retrievalService.retrieve(text, null, WEB, TOP_K);
+        // A search failure (Qdrant or the embedding call down or slow) used to
+        // fail the whole request with a 500. Now the model answers without
+        // sources — it then says it can't find that on the website, and the
+        // visitor is offered a person — and the cause is logged.
+        long started = System.currentTimeMillis();
+        final String query = text;
+        RetrievalService.RetrievalResult rag;
+        try {
+            rag = within(() -> retrievalService.retrieve(query, null, WEB, TOP_K), RETRIEVE_TIMEOUT_SECONDS, "search");
+            if (rag == null) rag = new RetrievalService.RetrievalResult(List.of(), "", List.of());
+        } catch (Exception ex) {
+            log.error("[SITE-CHAT] search failed for session {}: {} — {}", s.getId(), ex.getClass().getSimpleName(), ex.getMessage());
+            rag = new RetrievalService.RetrievalResult(List.of(), "", List.of());
+        }
         Map<String, Citation> labels = new LinkedHashMap<>();       // W1 -> citation
         Map<String, String> labelBySource = new HashMap<>();         // "PAGE:12" -> W1
         Map<Long, String> pageUrls = pageUrls(rag);
@@ -247,8 +311,8 @@ public class SiteAssistantService {
             String label = labelBySource.computeIfAbsent(key, k -> "W" + (labelBySource.size() + 1));
             labels.putIfAbsent(label, new Citation(label, c.sourceRef(), url));
             sources.append('[').append(label).append("] ").append(c.sourceRef() == null ? "" : c.sourceRef())
-                   .append(" — ").append(url).append('\n')
-                   .append(injectionScanner.scan(trim(c.content(), 1800)).sanitised()).append("\n\n");
+                    .append(" — ").append(url).append('\n')
+                    .append(injectionScanner.scan(trim(c.content(), 1800)).sanitised()).append("\n\n");
         }
         String sourcesBlock = sources.length() == 0 ? "(no page of the website matched this question)"
                 : injectionScanner.wrapUntrusted("website-pages", sources.toString().trim());
@@ -260,16 +324,19 @@ public class SiteAssistantService {
         String aiNeed = null;
         Long interactionId = null;
         try {
-            AiChatService.AiResult r = chatService.completeJson(
-                    AiChatService.AiCall.of(ANSWER_PROMPT, TaskType.SITE_ASSISTANT_ANSWER)
-                            .tenant(null)
-                            .entity("SITE_CHAT", s.getId())
-                            .chunks(rag.chunkIds())
-                            .var("question", injectionScanner.scan(text).sanitised())
-                            .var("history", history(s.getId(), asked.getId()))
-                            .var("page", req.page() == null || req.page().isBlank() ? "the home page" : trim(req.page(), 200))
-                            .var("today", LocalDate.now().toString())
-                            .var("sources", sourcesBlock));
+            // Built here (history reads the database on this thread); only the
+            // model call runs under the deadline.
+            AiChatService.AiCall call = AiChatService.AiCall.of(ANSWER_PROMPT, TaskType.SITE_ASSISTANT_ANSWER)
+                    .tenant(null)
+                    .entity("SITE_CHAT", s.getId())
+                    .chunks(rag.chunkIds())
+                    .var("question", injectionScanner.scan(text).sanitised())
+                    .var("history", history(s.getId(), asked.getId()))
+                    .var("page", req.page() == null || req.page().isBlank() ? "the home page" : trim(req.page(), 200))
+                    .var("today", LocalDate.now().toString())
+                    .var("sources", sourcesBlock);
+            int left = answerTimeoutSeconds - (int) ((System.currentTimeMillis() - started) / 1000);
+            AiChatService.AiResult r = within(() -> chatService.completeJson(call), left, "answer");
             interactionId = r.interactionId();
             JsonNode json = r.json();
             answer = json == null ? r.content() : json.path("answer").asText(r.content());

@@ -4,6 +4,7 @@ import com.kashi.grc.common.dto.ApiResponse;
 import com.kashi.grc.common.util.UtilityService;
 import com.kashi.grc.enquiry.service.EnquiryService;
 import com.kashi.grc.siteassistant.dto.SiteChatDtos.*;
+import com.kashi.grc.siteassistant.service.SiteAssistantCrawler;
 import com.kashi.grc.siteassistant.service.SiteAssistantIndexer;
 import com.kashi.grc.siteassistant.service.SiteAssistantService;
 import io.swagger.v3.oas.annotations.Operation;
@@ -12,6 +13,7 @@ import lombok.RequiredArgsConstructor;
 import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.web.bind.annotation.*;
 
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -33,6 +35,7 @@ public class SiteAssistantAdminController {
 
     private final SiteAssistantService service;
     private final SiteAssistantIndexer indexer;
+    private final SiteAssistantCrawler crawler;
     private final UtilityService       utilityService;
 
     @GetMapping("/enquiries/{enquiryId}/chat")
@@ -59,7 +62,21 @@ public class SiteAssistantAdminController {
     @GetMapping("/status")
     @Operation(summary = "What the assistant can answer from: pages, chunks, quarantined content, failed indexing")
     public ApiResponse<Map<String, Object>> status() {
-        return ApiResponse.success(indexer.status());
+        Map<String, Object> m = new LinkedHashMap<>(indexer.status());
+        m.put("autoSync", crawler.lastRun());      // where pages come from, and how the last automatic run went
+        return ApiResponse.success(m);
+    }
+
+    @PostMapping("/sync-pages")
+    @PreAuthorize(MANAGE)
+    @Operation(summary = "Read the website now and sync its pages (also runs hourly on its own)")
+    public ApiResponse<Map<String, Object>> syncPagesNow() {
+        // In the background: reading the site takes a little while. The status
+        // panel shows the outcome (autoSync) when it is done.
+        Thread t = new Thread(() -> crawler.crawl("manual"), "site-assistant-sync-now");
+        t.setDaemon(true);
+        t.start();
+        return ApiResponse.success(Map.of("started", true));
     }
 
     @GetMapping("/pages")

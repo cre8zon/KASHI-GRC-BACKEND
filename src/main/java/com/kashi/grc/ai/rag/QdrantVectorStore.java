@@ -61,6 +61,8 @@ public class QdrantVectorStore implements VectorStore {
                 .baseUrl(cfg.getUrl())
                 .defaultHeader("Content-Type", MediaType.APPLICATION_JSON_VALUE);
         if (cfg.getApiKey() != null && !cfg.getApiKey().isBlank()) b.defaultHeader("api-key", cfg.getApiKey());
+        // The configured timeouts, finally applied (see HttpTimeouts).
+        b.requestFactory(com.kashi.grc.ai.provider.HttpTimeouts.factory(cfg.getConnectTimeoutSeconds(), cfg.getReadTimeoutSeconds()));
         this.rest = b.build();
     }
 
