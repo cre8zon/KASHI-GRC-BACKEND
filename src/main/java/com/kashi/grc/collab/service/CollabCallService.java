@@ -22,7 +22,10 @@ import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.ZoneId;
+import java.util.Comparator;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -75,7 +78,9 @@ public class CollabCallService {
         Caller c = access.caller();
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("enabled", liveKit.enabled());
-        out.put("canStart", liveKit.enabled() && c.holds(CollabMeetingService.PERM_MEETING));
+        // Calling is for anyone who can see where the call happens (a chat, a
+        // workspace) — not only for people who may schedule meetings.
+        out.put("canStart", liveKit.enabled() && (!c.guest() || c.holds(CollabMeetingService.PERM_MEETING)));
         return out;
     }
 
@@ -95,6 +100,17 @@ public class CollabCallService {
         if (me == null && !roomMember && !meetingService.canRun(c, m)) {
             throw new BusinessException("COLLAB_NOT_INVITED", "Only people invited to this meeting can join the call", HttpStatus.FORBIDDEN);
         }
+        if (CollabMeetingService.isCall(m) && CollabMeetingService.callEnded(m, LocalDateTime.now())) {
+            // "Call back" / "Rejoin" on a call that has ended starts a NEW call
+            // with the same people, rung like any call. Reopening the old one
+            // mixed two calls into one record: its length, who came — and the
+            // first call's attendance made an unanswered callback look
+            // answered, so no "missed call" was ever sent for it. Each call is
+            // now its own entry. The browser follows the new meeting id.
+            if (m.getRoomId() == null) return callAgain(c, m);
+            m.setEndsAt(null);                 // a room's drop-in: picked up again, nobody is rung
+            meetingRepository.save(m);
+        }
         markAttended(m, c.userId());
         String room = m.getRoomRef() != null ? m.getRoomRef() : CollabMeetingService.roomRef(m);
         log.info("[COLLAB] Call join | meeting={} | user={}", m.getId(), c.userId());
@@ -103,26 +119,52 @@ public class CollabCallService {
         return out;
     }
 
-    /** Start a call with these people now. */
+    /** A new call to the people of an ended one — "Call back", "Rejoin". */
+    private Map<String, Object> callAgain(Caller c, CollabMeeting old) {
+        List<Long> others = attendeeRepository.findByMeetingId(old.getId()).stream()
+                .map(CollabMeetingAttendee::getUserId).filter(u -> !u.equals(c.userId())).distinct().toList();
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("workspaceId", old.getWorkspaceId());
+        body.put("programmeId", old.getProgrammeId());
+        // "Call · <name>" names whoever calls, so a callback is named after its caller.
+        body.put("title", old.getTitle() != null && old.getTitle().startsWith("Call · ") ? "" : old.getTitle());
+        body.put("timeZone", old.getTimeZone());
+        body.put("attendeeUserIds", others);
+        log.info("[COLLAB] Call again | from={} | user={} | people={}", old.getId(), c.userId(), others.size());
+        return callNow(body);
+    }
+
+    /**
+     * Start a call now — from Meetings, a workspace or a chat. Anyone who can
+     * see where the call happens may start one (the meeting permission is for
+     * SCHEDULING). It is open-ended: it ends when the last person leaves
+     * (CollabReminderScheduler stamps the end), not after a guessed hour.
+     */
     @Transactional
     public Map<String, Object> callNow(Map<String, Object> body) {
         requireEnabled();
         Caller c = access.caller();
+        Long wsId = longOrNull(body.get("workspaceId"));
+        if (wsId != null) {
+            CollabWorkspace ws = access.requireVisible(c, wsId);
+            if (!CollabWorkspace.ACTIVE.equals(ws.getStatus())) throw bad("COLLAB_ARCHIVED", "This workspace is archived");
+        } else if (c.guest()) {
+            throw new BusinessException("COLLAB_INTERNAL_ONLY", "Calls outside a workspace are for the organisation's own staff", HttpStatus.FORBIDDEN);
+        }
         LocalDateTime now = LocalDateTime.now().truncatedTo(ChronoUnit.MINUTES);
         Map<String, Object> m = new LinkedHashMap<>();
-        m.put("workspaceId", body.get("workspaceId"));
-        m.put("programmeId", body.get("programmeId"));
+        m.put("workspaceId", wsId);
+        m.put("programmeId", wsId == null ? null : body.get("programmeId"));
         String title = body.get("title") == null ? "" : body.get("title").toString().trim();
         m.put("title", title.isEmpty() ? "Call · " + name(userRepository.findById(c.userId()).orElse(null)) : title);
         m.put("kind", "CALL");
         m.put("provider", CollabMeetingService.EMBEDDED);
         m.put("startsAt", now.toString());
-        m.put("endsAt", now.plusHours(1).toString());
+        m.put("timeZone", body.get("timeZone"));
         m.put("attendeeUserIds", body.get("attendeeUserIds"));
-        Map<String, Object> meeting = meetingService.create(m);    // checks permission and who may be invited
-        Long id = ((Number) meeting.get("id")).longValue();
-        Map<String, Object> out = new LinkedHashMap<>(joinMeeting(id));
-        out.put("meetingId", id);
+        CollabMeeting meeting = meetingService.createCore(c, m, null, null, null, null, null);   // checks who may be invited
+        Map<String, Object> out = new LinkedHashMap<>(joinMeeting(meeting.getId()));
+        out.put("meetingId", meeting.getId());
         return out;
     }
 
@@ -139,6 +181,27 @@ public class CollabCallService {
                   .filter(r -> canSee(c, r))
                   .sorted((a, b) -> a.getName().compareToIgnoreCase(b.getName()))
                   .toList();
+        List<Map<String, Object>> list = roomMaps(c, rooms, null);
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("enabled", liveKit.enabled());
+        // Workspace rooms: any owner or MEMBER of that workspace. Rooms outside
+        // a workspace still need collab:meeting:manage.
+        List<Long> canCreateIn = access.visibleWorkspaces(c).stream()
+                .filter(ws -> access.canContribute(c, ws) || c.holds(CollabMeetingService.PERM_MEETING))
+                .map(CollabWorkspace::getId).toList();
+        out.put("canCreate", liveKit.enabled() && (c.holds(CollabMeetingService.PERM_MEETING) || !canCreateIn.isEmpty()));
+        out.put("canCreateInternal", liveKit.enabled() && c.holds(CollabMeetingService.PERM_MEETING) && !c.guest());
+        out.put("canCreateIn", canCreateIn);
+        out.put("rooms", list);
+        return out;
+    }
+
+    /**
+     * The card for each room: members, who is in it now, its schedule and
+     * next date. inRoom: the room's meetings when the caller already has them
+     * (the room page), so they are not read twice; null = read here.
+     */
+    private List<Map<String, Object>> roomMaps(Caller c, List<CollabRoom> rooms, List<CollabMeeting> inRoomGiven) {
         Map<String, List<Long>> live = liveKit.participants(rooms.stream().map(CollabRoom::getRoomRef).filter(Objects::nonNull).toList());
         List<Map<String, Object>> list = new ArrayList<>();
         Map<Long, List<CollabRoomMember>> members = roomMemberRepository.findByRoomIdIn(rooms.stream().map(CollabRoom::getId).toList())
@@ -164,23 +227,21 @@ public class CollabCallService {
                 return p;
             }).toList());
             List<Long> in = r.getRoomRef() == null ? null : live.get(r.getRoomRef());
-            x.put("live", in == null ? null : in.stream().map(uid -> name(users.containsKey(uid) ? users.get(uid)
-                                                                          : userRepository.findById(uid).orElse(null))).toList());
+            // People, not names: two members called "Priya" are still two people.
+            x.put("live", in == null ? null : in.stream().map(uid -> {
+                Map<String, Object> p = new LinkedHashMap<>();
+                p.put("userId", uid);
+                p.put("name", name(users.containsKey(uid) ? users.get(uid) : userRepository.findById(uid).orElse(null)));
+                return p;
+            }).toList());
+            List<CollabMeeting> inRoom = inRoomGiven != null ? inRoomGiven
+                    : meetingRepository.findByRoomIdAndIsDeletedFalseOrderByStartsAtDesc(r.getId());
+            x.put("schedule", schedule(r, inRoom));
+            x.put("next", next(inRoom));
             x.put("canManage", canManage(c, r));
             list.add(x);
         }
-        Map<String, Object> out = new LinkedHashMap<>();
-        out.put("enabled", liveKit.enabled());
-        // Workspace rooms: any owner or MEMBER of that workspace. Rooms outside
-        // a workspace still need collab:meeting:manage.
-        List<Long> canCreateIn = access.visibleWorkspaces(c).stream()
-                .filter(ws -> access.canContribute(c, ws) || c.holds(CollabMeetingService.PERM_MEETING))
-                .map(CollabWorkspace::getId).toList();
-        out.put("canCreate", liveKit.enabled() && (c.holds(CollabMeetingService.PERM_MEETING) || !canCreateIn.isEmpty()));
-        out.put("canCreateInternal", liveKit.enabled() && c.holds(CollabMeetingService.PERM_MEETING) && !c.guest());
-        out.put("canCreateIn", canCreateIn);
-        out.put("rooms", list);
-        return out;
+        return list;
     }
 
     @Transactional
@@ -226,9 +287,18 @@ public class CollabCallService {
         }
         if (body.containsKey("name")) r.setName(required(body.get("name"), "A room needs a name"));
         if (body.containsKey("description")) r.setDescription(trim(body.get("description"), 1000));
-        if (body.containsKey("archived")) r.setArchived(Boolean.parseBoolean(String.valueOf(body.get("archived"))));
+        boolean archiving = false;
+        if (body.containsKey("archived")) {
+            boolean a = Boolean.parseBoolean(String.valueOf(body.get("archived")));
+            archiving = a && !r.isArchived();
+            r.setArchived(a);
+        }
         r.setUpdatedBy(c.userId());
         roomRepository.save(r);
+        // An archived room leaves every list, so its schedule must go with it:
+        // otherwise "<room> room" meetings keep turning up in everyone's agenda
+        // with no room to open, edit or stop. What already happened stays.
+        if (archiving) clearSchedule(c, r);
         if (body.containsKey("memberUserIds")) {
             Set<Long> members = new LinkedHashSet<>(ids(body.get("memberUserIds")));
             members.add(r.getCreatedBy());
@@ -274,12 +344,17 @@ public class CollabCallService {
             LocalDateTime now = LocalDateTime.now().truncatedTo(ChronoUnit.MINUTES);
             Map<String, Object> body = new LinkedHashMap<>();
             body.put("workspaceId", r.getWorkspaceId());
-            body.put("title", r.getName() + " · " + now.format(java.time.format.DateTimeFormatter.ofPattern("d MMM yyyy")));
+            body.put("title", r.getName() + " · " + now.atZone(ZoneId.systemDefault()).withZoneSameInstant(meetingService.zoneOfTenant(r.getTenantId()))
+                    .format(java.time.format.DateTimeFormatter.ofPattern("d MMM yyyy")));
             body.put("kind", "CALL");
             body.put("provider", CollabMeetingService.EMBEDDED);
             body.put("startsAt", now.toString());
             body.put("attendeeUserIds", List.of(c.userId()));
             session = meetingService.createCore(c, body, r.getId(), r.getRoomRef(), null, "", CollabMeeting.HELD);
+        }
+        if (CollabMeetingService.isCall(session) && session.getEndsAt() != null) {
+            session.setEndsAt(null);           // today's session, picked up again
+            meetingRepository.save(session);
         }
         markAttended(session, c.userId());
         log.info("[COLLAB] Room join | room={} | session={} | user={}", r.getId(), session.getId(), c.userId());
@@ -297,17 +372,82 @@ public class CollabCallService {
             LocalDateTime end = m.getEndsAt() != null ? m.getEndsAt() : m.getStartsAt().plusHours(2);
             if (!m.getStartsAt().isAfter(now.plusMinutes(15)) && !end.isBefore(now)) return m;
         }
-        CollabMeeting lastDropIn = ms.stream()
-                .filter(m -> "CALL".equals(m.getKind()) && CollabMeeting.HELD.equals(m.getStatus()) && m.getSeriesRef() == null)
-                .filter(m -> m.getStartsAt().isAfter(now.minusHours(12)))
+        // Otherwise today's drop-in session, if there is one. ONE record per room
+        // per day: dropping in three times on a Tuesday is one "Room · 1 Dec"
+        // session with its notes, not three near-empty meetings.
+        // "Today" where the room's organisation is — not on the server's UTC
+        // clock, which in India turned at 05:30 in the morning.
+        ZoneId zone = meetingService.zoneOfTenant(r.getTenantId());
+        LocalDate today = now.atZone(ZoneId.systemDefault()).withZoneSameInstant(zone).toLocalDate();
+        return ms.stream()
+                .filter(m -> CollabMeetingService.isCall(m) && m.getSeriesRef() == null && !CollabMeeting.CANCELLED.equals(m.getStatus()))
+                .filter(m -> m.getStartsAt().atZone(ZoneId.systemDefault()).withZoneSameInstant(zone).toLocalDate().equals(today))
                 .findFirst().orElse(null);
-        if (lastDropIn == null) return null;
-        List<Long> inRoom = liveKit.participants(List.of(r.getRoomRef())).get(r.getRoomRef());
-        if (inRoom != null) return inRoom.isEmpty() ? null : lastDropIn;        // people still in it → same session
-        return lastDropIn.getStartsAt().isAfter(now.minusHours(2)) ? lastDropIn : null;   // server not asked: assume a recent one is still on
+    }
+
+    /**
+     * "Decline" on the ringing card. The caller used to keep waiting — Decline
+     * only closed the card on the callee's own screen. Now the answer is
+     * recorded (DECLINED, so no "missed call" follows) and the people who rang
+     * — the organiser, and anyone already in the call — are told at once.
+     */
+    @Transactional
+    public Map<String, Object> decline(Long meetingId) {
+        Caller c = access.caller();
+        CollabMeeting m = meetingService.requireVisible(c, meetingId);
+        CollabMeetingAttendee a = attendeeRepository.findByMeetingIdAndUserId(m.getId(), c.userId())
+                .orElseThrow(() -> new BusinessException("COLLAB_NOT_INVITED", "You were not called to this", HttpStatus.FORBIDDEN));
+        if (!Boolean.TRUE.equals(a.getAttended())) {
+            a.setResponse("DECLINED");
+            a.setRespondedAt(LocalDateTime.now());
+            attendeeRepository.save(a);
+        }
+        Set<Long> tell = new LinkedHashSet<>();
+        tell.add(m.getOrganizerId());
+        if (liveKit.enabled()) {
+            String ref = CollabMeetingService.callRef(m);
+            tell.addAll(liveKit.participants(List.of(ref)).getOrDefault(ref, List.of()));
+        }
+        tell.remove(c.userId());
+        String msg = name(userRepository.findById(c.userId()).orElse(null)) + " declined the call: \"" + m.getTitle() + "\"";
+        for (Long u : tell) {
+            try {
+                notificationService.send(u, CollabMeetingService.CALL_DECLINED, msg, "COLLAB_MEETING", m.getId());
+            } catch (RuntimeException e) {
+                log.warn("[COLLAB] Decline notification failed (non-fatal) | user={} | {}", u, e.getMessage());
+            }
+        }
+        return Map.of("declined", true);
+    }
+
+    /**
+     * The browser says "I left". If that leaves nobody in a call — no person,
+     * no guest — the call ends NOW, instead of at the next two-minute sweep,
+     * and an unanswered call becomes a missed call straight away (which also
+     * stops the ringing on the other side). The leaver's own identity may
+     * still be listed for a moment after disconnecting, so it is ignored.
+     */
+    @Transactional
+    public Map<String, Object> left(Long meetingId) {
+        Caller c = access.caller();
+        CollabMeeting m = meetingService.requireVisible(c, meetingId);
+        if (!CollabMeetingService.isCall(m) || m.getEndsAt() != null) return Map.of("ended", m.getEndsAt() != null);
+        List<String> in = liveKit.identities(CollabMeetingService.callRef(m));
+        if (in == null) return Map.of("ended", false);                  // call server not reachable: the sweep decides
+        String me = "u" + c.userId() + ".";
+        if (in.stream().anyMatch(id -> !id.startsWith(me) && !id.equals("u" + c.userId()))) return Map.of("ended", false);
+        m.setEndsAt(LocalDateTime.now());
+        m.setStatus(CollabMeeting.HELD);
+        m.setUpdatedBy(c.userId());
+        meetingRepository.save(m);
+        meetingService.callFinished(m.getId());
+        return Map.of("ended", true);
     }
 
     private void markAttended(CollabMeeting m, Long userId) {
+        // Looking in early (tomorrow's meeting, to test the camera) is not attending it.
+        if (m.getStartsAt() != null
+                && LocalDateTime.now().isBefore(m.getStartsAt().minusMinutes(CollabMeetingService.JOIN_EARLY_MINUTES))) return;
         CollabMeetingAttendee a = attendeeRepository.findByMeetingIdAndUserId(m.getId(), userId).orElse(null);
         if (a == null) {
             a = CollabMeetingAttendee.builder().meetingId(m.getId()).userId(userId).attended(true).build();
@@ -343,18 +483,22 @@ public class CollabCallService {
     public Map<String, Object> room(Long roomId) {
         Caller c = access.caller();
         CollabRoom r = requireRoom(c, roomId);
-        Map<String, Object> out = new LinkedHashMap<>(roomMap(c, r));
+        // The room's meetings, read ONCE — the card, the schedule and the
+        // lists below all come from this (they were read three times).
+        List<CollabMeeting> all = meetingRepository.findByRoomIdAndIsDeletedFalseOrderByStartsAtDesc(r.getId());
+        Map<String, Object> out = new LinkedHashMap<>(roomMap(c, r, all));
         out.put("description", r.getDescription());
         out.put("archived", r.isArchived());
         out.put("enabled", liveKit.enabled());
         out.put("canSchedule", canSchedule(c, r));
+        out.put("notes", r.getNotes());
+        out.put("canEditNotes", !r.isArchived());
         LocalDateTime now = LocalDateTime.now();
-        List<CollabMeeting> ms = meetingRepository.findByRoomIdAndIsDeletedFalseOrderByStartsAtDesc(r.getId()).stream()
-                .filter(m -> meetingService.canSee(c, m)).toList();
+        List<CollabMeeting> ms = all.stream().filter(m -> meetingService.canSee(c, m)).toList();
         List<CollabMeeting> upcomingAll = ms.stream()
                 .filter(m -> CollabMeeting.SCHEDULED.equals(m.getStatus())
                         && !(m.getEndsAt() != null ? m.getEndsAt() : m.getStartsAt().plusHours(2)).isBefore(now))
-                .sorted(java.util.Comparator.comparing(CollabMeeting::getStartsAt)).toList();
+                .sorted(Comparator.comparing(CollabMeeting::getStartsAt)).toList();
         // A repeating meeting is ONE row: its next occurrence, with how many are left.
         Map<String, Long> left = upcomingAll.stream().filter(m -> m.getSeriesRef() != null)
                 .collect(Collectors.groupingBy(CollabMeeting::getSeriesRef, Collectors.counting()));
@@ -362,13 +506,26 @@ public class CollabCallService {
         List<CollabMeeting> upcoming = upcomingAll.stream()
                 .filter(m -> m.getSeriesRef() == null || seen.add(m.getSeriesRef()))
                 .limit(30).toList();
+        // Sessions are what HAPPENED: held (someone joined), or written up. A
+        // stand-up date nobody came to, or a cancelled one, is not a session —
+        // listing them buried the real history under "Scheduled" rows.
         List<CollabMeeting> past = ms.stream().filter(m -> !upcomingAll.contains(m))
-                .filter(m -> !CollabMeeting.CANCELLED.equals(m.getStatus()) || m.getStartsAt().isBefore(now))
+                .filter(m -> CollabMeeting.HELD.equals(m.getStatus())
+                        || (m.getMinutes() != null && !m.getMinutes().isBlank()))
                 .limit(30).toList();
         List<Map<String, Object>> up = meetingService.summaries(c, upcoming);
         up.forEach(x -> { if (x.get("seriesRef") != null) x.put("seriesLeft", left.get((String) x.get("seriesRef"))); });
         out.put("upcoming", up);
-        out.put("past", meetingService.summaries(c, past));
+        List<Map<String, Object>> sessions = meetingService.summaries(c, past);
+        Map<Long, Long> actions = meetingService.followUpCounts(c.tenantId(), past.stream().map(CollabMeeting::getId).toList());
+        sessions.forEach(x -> x.put("actionCount", actions.getOrDefault((Long) x.get("id"), 0L)));
+        out.put("past", sessions);
+        // When the session now on began — "Live now · 14 min" on the stage.
+        out.put("liveSince", ms.stream()
+                .filter(m -> !CollabMeeting.CANCELLED.equals(m.getStatus()) && !m.getStartsAt().isAfter(now)
+                        && m.getStartsAt().isAfter(now.minusHours(12))
+                        && (m.getEndsAt() == null || !m.getEndsAt().isBefore(now)))
+                .map(CollabMeeting::getStartsAt).min(Comparator.naturalOrder()).orElse(null));
         return out;
     }
 
@@ -387,70 +544,159 @@ public class CollabCallService {
         if (!canSchedule(c, r)) {
             throw new BusinessException("COLLAB_ROOM_DENIED", "You cannot schedule meetings in this room", HttpStatus.FORBIDDEN);
         }
-        LocalDateTime start = parseTime(body.get("startsAt"), "a start time");
-        LocalDateTime end = body.get("endsAt") == null || body.get("endsAt").toString().isBlank() ? null : parseTime(body.get("endsAt"), "an end time");
+        LocalDateTime start = CollabMeetingService.dateTime(body.get("startsAt"), true);
+        LocalDateTime end = CollabMeetingService.dateTime(body.get("endsAt"), false);
         if (end != null && end.isBefore(start)) throw bad("COLLAB_BAD_TIMES", "The meeting ends before it starts");
         java.time.Duration length = end == null ? null : java.time.Duration.between(start, end);
-        String repeat = body.get("repeat") == null ? "NONE" : body.get("repeat").toString().toUpperCase();
-        List<LocalDateTime> starts = new ArrayList<>();
-        if ("NONE".equals(repeat)) {
-            starts.add(start);
-        } else {
-            if (!Set.of("DAILY", "WEEKDAYS", "WEEKLY").contains(repeat)) throw bad("COLLAB_BAD_REPEAT", "Repeat must be NONE, DAILY, WEEKDAYS or WEEKLY");
-            java.time.LocalDate until;
-            try { until = java.time.LocalDate.parse(String.valueOf(body.get("repeatUntil")).substring(0, 10)); }
-            catch (RuntimeException e) { throw bad("COLLAB_BAD_DATE", "Choose the date the meeting repeats until"); }
-            if (until.isBefore(start.toLocalDate())) throw bad("COLLAB_BAD_DATE", "The repeat end date is before the first meeting");
-            for (LocalDateTime t = start; !t.toLocalDate().isAfter(until); t = "WEEKLY".equals(repeat) ? t.plusWeeks(1) : t.plusDays(1)) {
-                java.time.DayOfWeek d = t.getDayOfWeek();
-                if ("WEEKDAYS".equals(repeat) && (d == java.time.DayOfWeek.SATURDAY || d == java.time.DayOfWeek.SUNDAY)) continue;
-                starts.add(t);
-                if (starts.size() > 120) throw bad("COLLAB_TOO_MANY", "At most 120 occurrences — choose an earlier end date");
-            }
-            if (starts.isEmpty()) throw bad("COLLAB_BAD_DATE", "No meeting falls in that range");
-        }
+        String repeat = CollabMeetingService.repeatRule(body.get("repeat"));
+        String zoneId = CollabMeetingService.zoneId(body.get("timeZone"));
+        List<LocalDateTime> starts = "NONE".equals(repeat) ? List.of(start)
+                : CollabMeetingService.occurrences(start, repeat, body.get("repeatUntil"), meetingService.zoneForOrUser(zoneId, c.userId()));
+        String series = "NONE".equals(repeat) ? null : java.util.UUID.randomUUID().toString();
+        String rule = series == null ? null : repeat + "|" + CollabMeetingService.untilDate(body.get("repeatUntil"));
+        // A room has ONE standing schedule. A new repeating schedule REPLACES the
+        // one before it — its occurrences still to come go; the ones that
+        // happened, with their notes, stay. Without this, adjusting the
+        // stand-up three times left three stand-ups on every day.
+        int replaced = series == null ? 0 : clearSchedule(c, r);
         List<Long> members = roomMemberRepository.findByRoomId(r.getId()).stream().map(CollabRoomMember::getUserId).toList();
-        String series = starts.size() > 1 ? java.util.UUID.randomUUID().toString() : null;
         String title = body.get("title") == null || body.get("title").toString().isBlank() ? r.getName() : body.get("title").toString().trim();
-        java.time.format.DateTimeFormatter fmt = java.time.format.DateTimeFormatter.ofPattern("d MMM yyyy, HH:mm");
-        String first = name(userRepository.findById(c.userId()).orElse(null)) + " scheduled \"" + title + "\" in the room \"" + r.getName()
-                + "\": " + start.format(fmt) + (series == null ? "" : ", repeating " + repeat.toLowerCase() + " (" + starts.size() + " times)");
-        Long firstId = null;
-        for (int k = 0; k < starts.size(); k++) {
-            LocalDateTime t = starts.get(k);
-            Map<String, Object> mb = new LinkedHashMap<>();
-            mb.put("workspaceId", r.getWorkspaceId());
-            mb.put("title", title);
-            mb.put("kind", body.getOrDefault("kind", "STATUS"));
-            mb.put("provider", CollabMeetingService.EMBEDDED);
-            mb.put("startsAt", t.toString());
-            if (length != null) mb.put("endsAt", t.plus(length).toString());
-            mb.put("agenda", body.get("agenda"));
-            mb.put("attendeeUserIds", members);
-            CollabMeeting m = meetingService.createCore(c, mb, r.getId(), r.getRoomRef(), series, k == 0 ? first : "", null);
-            if (series != null) {
-                m.setSeriesRule(repeat + "|" + String.valueOf(body.get("repeatUntil")).substring(0, 10));
-                meetingRepository.save(m);
-            }
-            if (firstId == null) firstId = m.getId();
+        Map<String, Object> mb = new LinkedHashMap<>();
+        mb.put("workspaceId", r.getWorkspaceId());
+        mb.put("title", title);
+        mb.put("kind", body.getOrDefault("kind", "STATUS"));
+        mb.put("provider", CollabMeetingService.EMBEDDED);
+        mb.put("startsAt", start.toString());
+        if (length != null) mb.put("endsAt", start.plus(length).toString());
+        mb.put("timeZone", zoneId);
+        mb.put("agenda", body.get("agenda"));
+        mb.put("attendeeUserIds", members);
+        // One meeting: as before. A schedule: every occurrence in two batched
+        // statements (createSeries) — a weekday stand-up to March took 51 s.
+        CollabMeeting firstMeeting = series == null
+                ? meetingService.createCore(c, mb, r.getId(), r.getRoomRef(), null, "", null)
+                : meetingService.createSeries(c, mb, starts, length, r.getId(), r.getRoomRef(), series, rule).get(0);
+        // Members are told once, not per occurrence.
+        String who = name(userRepository.findById(c.userId()).orElse(null));
+        String msg = series == null
+                ? who + " scheduled \"" + title + "\" in the room \"" + r.getName() + "\": " + meetingService.when(firstMeeting)
+                : who + (replaced > 0 ? " changed the schedule of the room \"" : " set a schedule for the room \"") + r.getName() + "\": \""
+                  + title + "\", " + CollabMeetingService.ruleLabel(rule) + ", from " + meetingService.when(firstMeeting);
+        meetingService.notifyAttendees(firstMeeting, members, c.userId(), msg, "COLLAB_MEETING");
+        if (!"false".equalsIgnoreCase(String.valueOf(body.get("emailInvite")))) {
+            meetingService.emailInvites(firstMeeting, rule, false, null, false);
         }
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("created", starts.size());
-        out.put("firstMeetingId", firstId);
+        out.put("replaced", replaced);
+        out.put("firstMeetingId", firstMeeting.getId());
         return out;
+    }
+
+    /** Remove the room's standing schedule: its occurrences still to come. */
+    @Transactional
+    public Map<String, Object> removeSchedule(Long roomId) {
+        Caller c = access.caller();
+        CollabRoom r = requireRoom(c, roomId);
+        if (!canSchedule(c, r)) {
+            throw new BusinessException("COLLAB_ROOM_DENIED", "You cannot change this room's schedule", HttpStatus.FORBIDDEN);
+        }
+        int n = clearSchedule(c, r);
+        if (n > 0) {
+            String who = name(userRepository.findById(c.userId()).orElse(null));
+            for (CollabRoomMember mm : roomMemberRepository.findByRoomId(r.getId())) {
+                if (mm.getUserId().equals(c.userId())) continue;
+                try {
+                    notificationService.send(mm.getUserId(), "COLLAB_ROOM", who + " removed the schedule of the room \"" + r.getName() + "\"",
+                            "COLLAB_ROOM", r.getId());
+                } catch (RuntimeException e) {
+                    log.warn("[COLLAB] Room notification failed (non-fatal) | {}", e.getMessage());
+                }
+            }
+        }
+        Map<String, Object> out = new LinkedHashMap<>(room(roomId));
+        out.put("removed", n);
+        return out;
+    }
+
+    /** The room's running notes. Any member (or manager) of the room. */
+    @Transactional
+    public Map<String, Object> saveNotes(Long roomId, Map<String, Object> body) {
+        Caller c = access.caller();
+        CollabRoom r = requireRoom(c, roomId);
+        if (r.isArchived()) throw bad("COLLAB_ROOM_ARCHIVED", "This room is archived");
+        String notes = body == null || body.get("notes") == null ? null : body.get("notes").toString();
+        if (notes != null && notes.length() > 20000) throw bad("COLLAB_TOO_LONG", "Room notes are limited to 20,000 characters");
+        r.setNotes(notes == null || notes.isBlank() ? null : notes);
+        r.setUpdatedBy(c.userId());
+        roomRepository.save(r);
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("notes", r.getNotes());
+        out.put("updatedAt", r.getUpdatedAt());
+        return out;
+    }
+
+    /** Future occurrences of the room's repeating meetings, removed. Returns how many. */
+    private int clearSchedule(Caller c, CollabRoom r) {
+        LocalDateTime now = LocalDateTime.now();
+        int n = 0;
+        for (CollabMeeting m : meetingRepository.findByRoomIdAndIsDeletedFalseOrderByStartsAtDesc(r.getId())) {
+            if (m.getSeriesRef() == null || !CollabMeeting.SCHEDULED.equals(m.getStatus()) || !m.getStartsAt().isAfter(now)) continue;
+            m.setDeleted(true);
+            m.setUpdatedBy(c.userId());
+            meetingRepository.save(m);
+            n++;
+        }
+        return n;
+    }
+
+    /**
+     * The room's standing schedule as the room shows it — null when it has
+     * none. "overlapping" > 1 means older duplicate schedules are still there;
+     * saving the schedule once replaces them all.
+     */
+    Map<String, Object> schedule(CollabRoom r, List<CollabMeeting> roomMeetings) {
+        LocalDateTime now = LocalDateTime.now();
+        List<CollabMeeting> future = roomMeetings.stream()
+                .filter(m -> m.getSeriesRef() != null && CollabMeeting.SCHEDULED.equals(m.getStatus()))
+                .filter(m -> !(m.getEndsAt() != null ? m.getEndsAt() : m.getStartsAt().plusHours(1)).isBefore(now))
+                .sorted(Comparator.comparing(CollabMeeting::getStartsAt)).toList();
+        if (future.isEmpty()) return null;
+        CollabMeeting next = future.get(0);
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("seriesRef", next.getSeriesRef());
+        out.put("rule", next.getSeriesRule());
+        out.put("title", next.getTitle());
+        out.put("nextId", next.getId());
+        out.put("nextStartsAt", next.getStartsAt());
+        out.put("nextEndsAt", next.getEndsAt());
+        out.put("timeZone", meetingService.zoneOf(next).getId());
+        out.put("remaining", future.stream().filter(m -> next.getSeriesRef().equals(m.getSeriesRef())).count());
+        out.put("overlapping", future.stream().map(CollabMeeting::getSeriesRef).distinct().count());
+        return out;
+    }
+
+    /** The room's next scheduled meeting (repeating or one-off); null when nothing is coming. */
+    private Map<String, Object> next(List<CollabMeeting> roomMeetings) {
+        LocalDateTime now = LocalDateTime.now();
+        return roomMeetings.stream()
+                .filter(m -> CollabMeeting.SCHEDULED.equals(m.getStatus()))
+                .filter(m -> !(m.getEndsAt() != null ? m.getEndsAt() : m.getStartsAt().plusHours(1)).isBefore(now))
+                .min(Comparator.comparing(CollabMeeting::getStartsAt))
+                .map(m -> {
+                    Map<String, Object> x = new LinkedHashMap<>();
+                    x.put("id", m.getId());
+                    x.put("title", m.getTitle());
+                    x.put("startsAt", m.getStartsAt());
+                    x.put("endsAt", m.getEndsAt());
+                    return x;
+                }).orElse(null);
     }
 
     private boolean canSchedule(Caller c, CollabRoom r) {
         if (canManage(c, r)) return true;
         return c.holds(CollabMeetingService.PERM_MEETING)
                 && roomMemberRepository.findByRoomIdAndUserId(r.getId(), c.userId()).isPresent();
-    }
-
-    private static LocalDateTime parseTime(Object o, String what) {
-        if (o == null || o.toString().isBlank()) throw bad("COLLAB_TIME_REQUIRED", "Choose " + what);
-        String s = o.toString().trim();
-        try { return LocalDateTime.parse(s.length() == 16 ? s + ":00" : s.substring(0, Math.min(19, s.length()))); }
-        catch (RuntimeException e) { throw bad("COLLAB_BAD_TIME", "Times must be YYYY-MM-DDTHH:MM: " + o); }
     }
 
     // ══════════════════════ HELPERS ══════════════════════════════════════════
@@ -519,23 +765,22 @@ public class CollabCallService {
     }
 
     /** The room as the list shows it (archived or no longer a member: just its id and name). */
+    /**
+     * One room's card. It used to build the caller's WHOLE room list — every
+     * room, its members, its meetings, a call-server lookup each — and pick
+     * this one out: 22 queries, about 2 seconds, on every 20-second refresh
+     * of the room page. Now it builds only this room.
+     */
     private Map<String, Object> roomMap(Caller c, CollabRoom r) {
-        Object list = rooms().get("rooms");
-        if (list instanceof List<?> l) {
-            for (Object o : l) {
-                Map<String, Object> x = cast(o);
-                if (r.getId().equals(x.get("id"))) return x;
-            }
-        }
-        Map<String, Object> out = new LinkedHashMap<>();
-        out.put("id", r.getId());
-        out.put("name", r.getName());
-        out.put("archived", r.isArchived());
-        return out;
+        return roomMap(c, r, null);
     }
 
-    @SuppressWarnings("unchecked")
-    private static Map<String, Object> cast(Object o) { return (Map<String, Object>) o; }
+    private Map<String, Object> roomMap(Caller c, CollabRoom r, List<CollabMeeting> inRoom) {
+        Map<String, Object> x = new LinkedHashMap<>(roomMaps(c, List.of(r), inRoom).get(0));
+        x.put("archived", r.isArchived());
+        return x;
+    }
+
 
     private void requireEnabled() {
         if (!liveKit.enabled()) {

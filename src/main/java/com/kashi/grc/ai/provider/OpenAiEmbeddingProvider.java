@@ -53,6 +53,8 @@ public class OpenAiEmbeddingProvider implements EmbeddingProvider {
                 .defaultHeader("Content-Type", MediaType.APPLICATION_JSON_VALUE)
                 .defaultHeader("Authorization", "Bearer " + embedCfg.getApiKey());
         embedCfg.getHeaders().forEach(b::defaultHeader);
+        // Embedding a question takes a second; 30 s is generous, and never "for ever" (HttpTimeouts).
+        b.requestFactory(HttpTimeouts.factory(10, 30));
         this.rest = b.build();
     }
 

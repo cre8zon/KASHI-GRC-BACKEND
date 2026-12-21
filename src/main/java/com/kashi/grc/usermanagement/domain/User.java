@@ -103,9 +103,14 @@ public class User extends AuditableEntity {
     @Column(name = "lockout_until")
     private LocalDateTime lockoutUntil;
 
+    /**
+     * The person's own time zone (IANA, e.g. "Asia/Kolkata"). NULL = not chosen
+     * yet: their organisation's zone applies, and the app fills it in from the
+     * browser at the next sign-in. Used to be "UTC" by default, which nothing
+     * read and nobody could change — so every user was "UTC" without meaning it.
+     */
     @Column(name = "timezone", length = 100)
-    @Builder.Default
-    private String timezone = "UTC";
+    private String timezone;
 
     // ── Relationships ─────────────────────────────────────────────
     @ManyToMany(fetch = FetchType.LAZY)

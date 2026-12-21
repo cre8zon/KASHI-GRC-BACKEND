@@ -107,6 +107,15 @@ public class CollabMeeting extends AuditableEntity {
     @Column(name = "reminder_sent_at")
     private LocalDateTime reminderSentAt;
 
+    /**
+     * The IANA zone it was scheduled in ("Asia/Kolkata"), sent by the
+     * organiser's browser. Notifications, reminders and calendar invites write
+     * times in this zone (starts_at itself stays the server's wall clock).
+     * NULL on older rows: collab.default-time-zone is used.
+     */
+    @Column(name = "time_zone", length = 40)
+    private String timeZone;
+
     /** SCHEDULED | HELD | CANCELLED */
     @Column(name = "status", nullable = false, length = 20)
     @lombok.Builder.Default

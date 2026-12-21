@@ -11,7 +11,7 @@ import org.springframework.stereotype.Repository;
 import java.util.List;
 
 @Repository
-public interface AiDocumentChunkRepository extends JpaRepository<AiDocumentChunk, Long> {
+public interface AiDocumentChunkRepository extends JpaRepository<AiDocumentChunk, Long>, AiDocumentChunkRepositoryCustom {
 
     List<AiDocumentChunk> findBySourceTypeAndSourceIdOrderByChunkIndexAsc(ChunkSourceType sourceType, Long sourceId);
 

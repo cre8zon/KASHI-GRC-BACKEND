@@ -13,6 +13,10 @@ import com.kashi.grc.collab.repository.CollabRoomMemberRepository;
 import com.kashi.grc.collab.repository.CollabRoomRepository;
 import com.kashi.grc.collab.service.CollabAccessService.Caller;
 import com.kashi.grc.common.exception.BusinessException;
+import com.kashi.grc.common.service.EmailSenderService;
+import com.kashi.grc.notification.service.NotificationService;
+import com.kashi.grc.usermanagement.repository.UserRepository;
+import org.springframework.beans.factory.annotation.Value;
 import com.kashi.grc.tenant.repository.TenantRepository;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -33,6 +37,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.regex.Pattern;
+import java.util.Set;
+import java.util.stream.Collectors;
 
 /**
  * Call links and guest entry.
@@ -91,6 +97,13 @@ public class CollabCallLinkService {
     private final TenantRepository                tenantRepository;
     private final LiveKitService                  liveKit;
     private final CollabGuestRateLimiter          rateLimiter;
+    private final NotificationService             notificationService;
+    private final UserRepository                  userRepository;
+    private final EmailSenderService              emailSender;
+
+    /** Where emailed links point (the app's own address). */
+    @Value("${kashi.app.base-url:http://localhost:3000}")
+    private String appBaseUrl;
 
     // ══════════════════════ IN THE CALL (signed in) ══════════════════════════
 
@@ -301,9 +314,37 @@ public class CollabCallLinkService {
         CollabCallLink l = CODE.matcher(code == null ? "" : code).matches()
                 ? linkRepository.findByCodeAndIsDeletedFalse(code).orElse(null) : null;
         boolean mine = l != null && l.getTenantId().equals(c.tenantId());
-        out.put("active", l != null && l.usable(LocalDateTime.now()) && targetOpen(l));
+        LocalDateTime now = LocalDateTime.now();
+        String problem = problem(l, now);
+        out.put("active", problem == null);
+        out.put("reason", problem);
         out.put("title", mine ? titleOf(l) : null);
         out.put("kind", l == null ? null : l.getTargetType());
+        // For the chat card: is the call on (and how many are in it), or over?
+        if (mine) {
+            CollabMeeting m = CollabCallLink.MEETING.equals(l.getTargetType())
+                    ? meetingRepository.findByIdAndTenantIdAndIsDeletedFalse(l.getTargetId(), l.getTenantId()).orElse(null) : null;
+            boolean ended = false;
+            if (m != null) {
+                boolean call = CollabMeetingService.isCall(m);
+                ended = call && CollabMeetingService.callEnded(m, now);
+                out.put("meetingId", m.getId());
+                out.put("isCall", call);
+                out.put("startsAt", m.getStartsAt());
+                out.put("callState", call ? (!ended ? "LIVE"
+                        : CollabMeetingService.unanswered(m, attendeeRepository.findByMeetingId(m.getId())) ? "MISSED" : "ENDED") : null);
+                out.put("callerId", m.getOrganizerId());
+                if (ended && m.getEndsAt().isAfter(m.getStartsAt())) out.put("durationMinutes", Math.max(1L, Duration.between(m.getStartsAt(), m.getEndsAt()).toMinutes()));
+            }
+            if (problem == null && !ended) {
+                String ref = m != null ? (m.getRoomRef() != null ? m.getRoomRef() : CollabMeetingService.roomRef(m))
+                        : roomRepository.findByIdAndTenantIdAndIsDeletedFalse(l.getTargetId(), l.getTenantId()).map(CollabRoom::getRoomRef).orElse(null);
+                if (ref != null) {
+                    List<Long> in = liveKit.participants(List.of(ref)).get(ref);
+                    out.put("liveCount", in == null ? null : in.size());
+                }
+            }
+        }
         return out;
     }
 
@@ -316,8 +357,11 @@ public class CollabCallLinkService {
         CollabCallLink l = requireLinkPublic(code);
         LocalDateTime now = LocalDateTime.now();
         Map<String, Object> out = new LinkedHashMap<>();
-        boolean active = l.usable(now) && targetOpen(l);
+        String problem = problem(l, now);
+        boolean active = problem == null;
+        if (!active) log.info("[COLLAB] Call link opened but not usable | link={} | reason={}", l.getId(), problem);
         out.put("active", active);
+        out.put("reason", problem);
         out.put("guestsAllowed", active && l.isAllowGuests());
         out.put("title", active ? titleOf(l) : null);
         out.put("host", active ? tenantRepository.findById(l.getTenantId()).map(t -> t.getName()).orElse(null) : null);
@@ -337,7 +381,7 @@ public class CollabCallLinkService {
             log.info("[COLLAB] Guest honeypot hit | link={}", l.getId());
             return Map.of("requestId", 0, "secret", token(32), "status", CollabCallGuest.WAITING);
         }
-        if (!l.usable(LocalDateTime.now()) || !targetOpen(l)) throw ended();
+        if (problem(l, LocalDateTime.now()) != null) throw ended();
         if (!l.isAllowGuests()) {
             throw new BusinessException("COLLAB_GUESTS_OFF", "This call is not taking guests. Ask the person who sent the link.", HttpStatus.FORBIDDEN);
         }
@@ -381,7 +425,7 @@ public class CollabCallLinkService {
         Map<String, Object> out = new LinkedHashMap<>();
         CollabCallLink l = linkRepository.findById(g.getLinkId()).orElse(null);
         // The link was replaced or switched off for guests: nobody new gets in on it.
-        if (CollabCallGuest.WAITING.equals(g.getStatus()) && (l == null || !l.usable(now) || !l.isAllowGuests())) {
+        if (CollabCallGuest.WAITING.equals(g.getStatus()) && (problem(l, now) != null || !l.isAllowGuests())) {
             g.setStatus(CollabCallGuest.EXPIRED);
         }
         if (!lapse(g, now) && CollabCallGuest.WAITING.equals(g.getStatus())) g.setLastSeenAt(now);
@@ -479,7 +523,7 @@ public class CollabCallLinkService {
     private java.util.Optional<CollabCallLink> activeLink(Long tenantId, Target t) {
         LocalDateTime now = LocalDateTime.now();
         return linkRepository.findByTenantIdAndTargetTypeAndTargetIdAndRevokedFalseAndIsDeletedFalseOrderByIdDesc(tenantId, t.type, t.id)
-                .stream().filter(l -> l.usable(now)).findFirst();
+                .stream().findFirst();
     }
 
     /** A meeting link lasts until two hours after the meeting ends; a room link 30 days. Both renew when fetched. */
@@ -488,6 +532,125 @@ public class CollabCallLinkService {
         LocalDateTime end = m.getEndsAt() != null ? m.getEndsAt() : m.getStartsAt().plusHours(2);
         LocalDateTime base = end.isAfter(now) ? end : now;
         return base.plusHours(2);
+    }
+
+    /**
+     * Why a link does not work right now — null when it does.
+     *
+     * Read LIVE from the call, not from the stored expires_at. The stored
+     * expiry was fixed when the link was made (two hours after the meeting's
+     * end at that moment), so moving a meeting later killed its link, and a
+     * room's link died after 30 days. Now a meeting's link works until six
+     * hours after the meeting ends (a call's: twelve hours after it ended,
+     * so it can be picked up again), and a room's for as long as the room.
+     *   NOT_FOUND | REPLACED | CANCELLED | ENDED | ARCHIVED
+     */
+    private String problem(CollabCallLink l, LocalDateTime now) {
+        if (l == null) return "NOT_FOUND";
+        if (l.isRevoked() || l.isDeleted()) return "REPLACED";
+        if (CollabCallLink.MEETING.equals(l.getTargetType())) {
+            CollabMeeting m = meetingRepository.findByIdAndTenantIdAndIsDeletedFalse(l.getTargetId(), l.getTenantId()).orElse(null);
+            if (m == null || !CollabMeetingService.EMBEDDED.equals(m.getProvider())) return "ENDED";
+            if (CollabMeeting.CANCELLED.equals(m.getStatus())) return "CANCELLED";
+            if (CollabMeetingService.isCall(m)) {
+                return m.getEndsAt() != null && m.getEndsAt().plusHours(12).isBefore(now) ? "ENDED" : null;
+            }
+            LocalDateTime end = m.getEndsAt() != null ? m.getEndsAt() : m.getStartsAt().plusHours(1);
+            return end.plusHours(6).isBefore(now) ? "ENDED" : null;
+        }
+        CollabRoom r = roomRepository.findByIdAndTenantIdAndIsDeletedFalse(l.getTargetId(), l.getTenantId()).orElse(null);
+        return r == null || r.isArchived() ? "ARCHIVED" : null;
+    }
+
+    // ══════════════════════ ADD PEOPLE ════════════════════════════════════════
+
+    /**
+     * Add people to a call, from inside it or ahead of it.
+     *   userIds  colleagues (and the workspace's people) — added to the invite
+     *            list and rung ("X is calling you — join now") while the call
+     *            is on; told they are invited when it is not on yet.
+     *   emails   anyone else — the call's link by email; they ask to join as a
+     *            guest and someone in the call lets them in.
+     * Anyone in the call may add people, not only whoever runs it.
+     */
+    @Transactional
+    public Map<String, Object> invite(Map<String, Object> body) {
+        requireEnabled();
+        Caller c = access.caller();
+        Long meetingId;
+        try { meetingId = Long.parseLong(String.valueOf(body.get("meetingId"))); }
+        catch (NumberFormatException e) { throw new BusinessException("COLLAB_BAD_ID", "meetingId is required"); }
+        CollabMeeting m = requireInCall(c, meetingId);
+        if (CollabMeeting.CANCELLED.equals(m.getStatus())) {
+            throw new BusinessException("COLLAB_CANCELLED", "This meeting was cancelled");
+        }
+        String who = CollabCallService.name(userRepository.findById(c.userId()).orElse(null));
+        boolean on = meetingService.joinable(m);
+        Set<Long> eligible = meetingService.eligibleAttendees(m.getWorkspaceId(), m.getProgrammeId()).stream()
+                .map(p -> (Long) p.get("userId")).collect(Collectors.toSet());
+        int added = 0, rung = 0, notAllowed = 0;
+        Object rawIds = body.get("userIds");
+        if (rawIds instanceof java.util.Collection<?> list) {
+            for (Object o : list) {
+                Long uid;
+                try { uid = Long.parseLong(String.valueOf(o)); } catch (NumberFormatException e) { continue; }
+                if (uid.equals(c.userId())) continue;
+                if (!eligible.contains(uid)) { notAllowed++; continue; }
+                if (attendeeRepository.findByMeetingIdAndUserId(m.getId(), uid).isEmpty()) {
+                    CollabMeetingAttendee a = CollabMeetingAttendee.builder().meetingId(m.getId()).userId(uid).build();
+                    a.setTenantId(m.getTenantId());
+                    attendeeRepository.save(a);
+                    added++;
+                }
+                try {
+                    notificationService.send(uid, on ? "COLLAB_CALL" : "COLLAB_MEETING",
+                            on ? who + " is calling you: \"" + m.getTitle() + "\" — join now"
+                               : who + " invited you to \"" + m.getTitle() + "\" on "
+                                 + meetingService.at(m.getStartsAt(), "d MMM yyyy, HH:mm", meetingService.zoneOfUser(uid)),
+                            "COLLAB_MEETING", m.getId());
+                    rung++;
+                } catch (RuntimeException e) {
+                    log.warn("[COLLAB] Invite notification failed (non-fatal) | {}", e.getMessage());
+                }
+            }
+        }
+        int emailed = 0;
+        boolean guestsOff = false;
+        Object rawEmails = body.get("emails");
+        if (rawEmails instanceof java.util.Collection<?> list && !list.isEmpty()) {
+            limit("invite-mail:" + c.userId(), 40, Duration.ofHours(1));
+            Map<String, Object> link = link(m.getId());
+            guestsOff = !Boolean.TRUE.equals(link.get("allowGuests"));
+            String url = appBaseUrl.replaceAll("/+$", "") + link.get("path");
+            String subject = who + " invited you to a call: " + m.getTitle();
+            String html = "<div style=\"font-family:Arial,sans-serif;font-size:14px;color:#1f2937\">"
+                    + "<p style=\"font-size:16px;font-weight:600;margin:0 0 6px\">" + esc(m.getTitle()) + "</p>"
+                    + "<p style=\"margin:0 0 12px;color:#4b5563\">" + esc(who) + " invited you to a KashiGuard call"
+                    + (on ? " that is on now." : " on " + esc(meetingService.when(m)) + ".") + "</p>"
+                    + "<p><a href=\"" + esc(url) + "\" style=\"display:inline-block;padding:8px 14px;background:#4f46e5;color:#fff;border-radius:6px;text-decoration:none\">Join the call</a></p>"
+                    + "<p style=\"color:#6b7280;font-size:12px\">No account needed: enter your name and someone in the call lets you in.<br>"
+                    + esc(url) + "</p></div>";
+            int k = 0;
+            for (Object o : list) {
+                String e = o == null ? "" : o.toString().trim();
+                if (e.isEmpty() || e.length() > 200 || !EMAIL.matcher(e).matches()) continue;
+                if (++k > 10) break;
+                emailSender.sendMail(subject, html, "text/html", e);
+                emailed++;
+            }
+        }
+        log.info("[COLLAB] People added to call | meeting={} | added={} | rung={} | emailed={} | by={}", m.getId(), added, rung, emailed, c.userId());
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("added", added);
+        out.put("notified", rung);
+        out.put("emailed", emailed);
+        out.put("notAllowed", notAllowed);
+        out.put("guestsOff", guestsOff);
+        return out;
+    }
+
+    private static String esc(String s) {
+        return s == null ? "" : s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;");
     }
 
     /** The call behind the link still exists and is not cancelled or archived. */
@@ -573,7 +736,7 @@ public class CollabCallLinkService {
     private CollabCallLink requireLink(String code) {
         if (code == null || !CODE.matcher(code).matches()) throw ended();
         CollabCallLink l = linkRepository.findByCodeAndIsDeletedFalse(code).orElseThrow(this::ended);
-        if (!l.usable(LocalDateTime.now()) || !targetOpen(l)) throw ended();
+        if (problem(l, LocalDateTime.now()) != null) throw ended();
         return l;
     }
 

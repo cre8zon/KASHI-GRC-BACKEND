@@ -41,6 +41,7 @@ import java.time.Duration;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.*;
+import java.util.concurrent.*;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
@@ -55,13 +56,19 @@ import java.util.stream.Collectors;
  * tenant's data: retrieval runs with tenantId null and these two types only.
  *
  * ── WHEN A PERSON TAKES OVER ─────────────────────────────────────────────────
- * The widget always shows "Talk to a person". On top of that the reply
- * carries handover.suggest when any of these holds:
- *   - the visitor asks for a person, a demo, a call or a quote (rule);
- *   - the topic is contracts, a DPA, a security questionnaire, a pen-test
- *     report, procurement, a discount… (rule — never left to the model);
- *   - the model flags it (support problem, partnership, …);
- *   - the assistant could not answer twice in a row.
+ * The widget's header always has "Talk to a person". The in-chat offer
+ * (handover.suggest) is kept for when it is actually needed — offering it
+ * under every answer taught visitors to ignore it. Rules only, never the
+ * model:
+ *   - the visitor asks for one: a person, a call, a meeting, to be contacted,
+ *     or to book a demo ("how do I get a demo?" is answered from the site);
+ *   - only a person can do it: a quote or discount, contracts, a DPA or NDA,
+ *     procurement, a security questionnaire, a pen-test report, reselling;
+ *   - an existing customer's account problem;
+ *   - last resort: two questions in a row the website could not answer, a
+ *     limit reached, or the assistant failing.
+ * handover.type (the form's pre-filled "What do you need?") is sent either
+ * way, from the rule or the model's "need".
  * Handing over creates an Enquiry (channel CHAT) through EnquiryService —
  * same validation, duplicate folding and acknowledgement email as the forms —
  * with the AI's summary as its message. Later visitor messages go to the
@@ -82,6 +89,15 @@ import java.util.stream.Collectors;
 @RequiredArgsConstructor
 public class SiteAssistantService {
 
+    /**
+     * Prompt keys. Prompts are seeded create-only (PromptRegistry never
+     * overwrites a key), so a changed seed ships under a new key: these replace
+     * site.answer / site.handover, whose 700/400-token budgets were used up by
+     * Gemini's thinking before the JSON was finished.
+     */
+    static final String ANSWER_PROMPT = "site.assistant.answer";
+    static final String HANDOVER_PROMPT = "site.assistant.handover";
+
     private static final List<ChunkSourceType> WEB = List.of(ChunkSourceType.WEBSITE_PAGE, ChunkSourceType.WEBSITE_POST);
     private static final int TOP_K = 6;
     private static final int MAX_MESSAGE = 1000;
@@ -94,20 +110,24 @@ public class SiteAssistantService {
     // Handover rules that never depend on the model.
     private static final Pattern WANTS_PERSON = Pattern.compile(
             "\\b(talk|speak|chat)\\s+(to|with)\\s+(a\\s+|an\\s+|the\\s+|someone|somebody|sales|support|your\\s+team|human|person|agent|representative)"
-            + "|\\b(human|real person|someone from|call me|contact me|get in touch|reach out to me|callback|call back)\\b",
+                    + "|\\b(human|real person|someone from|call me|contact me|get in touch|reach out to me|callback|call back)\\b",
             Pattern.CASE_INSENSITIVE);
-    private static final Pattern WANTS_DEMO = Pattern.compile(
-            "\\b(book|schedule|arrange|get|see|want|request)\\s+(a\\s+|an\\s+)?(demo|walkthrough|trial|call|meeting)\\b|\\bdemo\\b",
+    /** Asking to BOOK something with the team — not "how do demos work?". */
+    private static final Pattern WANTS_MEETING = Pattern.compile(
+            "\\b(book|schedule|arrange|set up|request)\\s+(me\\s+)?(a\\s+|an\\s+)?(demo|walkthrough|call|meeting)\\b"
+                    + "|\\b(i|we)\\s+(would like|want|need|'d like)\\s+(a\\s+|an\\s+)?(demo|call|meeting)\\b",
             Pattern.CASE_INSENSITIVE);
+    /** Only the need, for pre-filling the handover form; never a reason to offer a person. */
+    private static final Pattern MENTIONS_DEMO = Pattern.compile("\\b(demo|trial|walkthrough)\\b", Pattern.CASE_INSENSITIVE);
     private static final Pattern SALES_ONLY = Pattern.compile(
             "\\b(quote|quotation|discount|custom pric|negotiat|invoice|purchase order|procurement|rfp|rfq|tender|"
-            + "contract|msa|master services|dpa|data processing agreement|nda|terms of service|sla\\b|"
-            + "pen ?test|penetration test|security questionnaire|vendor assessment of kashiguard|soc ?2 report|iso certificate|"
-            + "reseller|resell|partner(ship)? programme|partner program)",
+                    + "contract|msa|master services|dpa|data processing agreement|nda|terms of service|sla\\b|"
+                    + "pen ?test|penetration test|security questionnaire|vendor assessment of kashiguard|soc ?2 report|iso certificate|"
+                    + "reseller|resell|partner(ship)? programme|partner program)",
             Pattern.CASE_INSENSITIVE);
     private static final Pattern SUPPORT = Pattern.compile(
             "\\b(can'?t|cannot|unable to)\\s+(log ?in|sign ?in|access)|\\b(password reset|forgot (my )?password|"
-            + "bug|error message|not working|is down|outage|my account|my tenant|our workspace)\\b",
+                    + "bug|error message|not working|is down|outage|my account|my tenant|our workspace)\\b",
             Pattern.CASE_INSENSITIVE);
     private static final Pattern AUDIT_FIRM = Pattern.compile(
             "\\b(audit firm|auditing firm|ca firm|chartered accountant|we are auditors|our audit practice)\\b",
@@ -135,6 +155,56 @@ public class SiteAssistantService {
 
     @Value("${kashi.site-assistant.daily-answer-cap:1500}")
     private long dailyAnswerCap;
+
+    /**
+     * The longest a visitor waits for an answer, search included. The widget
+     * gives up at 45 s and shows only "something went wrong", so the server
+     * must answer first — with the fallback text if the model is slow. Before
+     * this there was no limit: a stalled model (or Qdrant, or the embedding
+     * call) held the request until the widget timed out, and the visitor saw
+     * the assistant "thinking" and then nothing useful.
+     */
+    @Value("${kashi.site-assistant.answer-timeout-seconds:30}")
+    private int answerTimeoutSeconds;
+
+    /** Searching the website pages: a few hundred ms normally. */
+    private static final int RETRIEVE_TIMEOUT_SECONDS = 8;
+
+    /**
+     * Runs the slow steps so ask() can stop waiting for them. Bounded: a burst
+     * of visitors queues briefly, and beyond that is answered with the
+     * fallback rather than piling up threads. Daemon threads, so shutdown is
+     * never held by a stuck model call.
+     */
+    private final ExecutorService slowSteps = new ThreadPoolExecutor(2, 16, 60, TimeUnit.SECONDS,
+            new ArrayBlockingQueue<>(64), r -> {
+        Thread t = new Thread(r, "site-chat-ai");
+        t.setDaemon(true);
+        return t;
+    });
+
+    /** The task's result, or the timeout / failure as an exception. Cancels on timeout. */
+    private <T> T within(Callable<T> task, int seconds, String what) throws Exception {
+        Future<T> f;
+        try {
+            f = slowSteps.submit(task);
+        } catch (RejectedExecutionException busy) {
+            throw new TimeoutException(what + ": too many questions at once");
+        }
+        try {
+            return f.get(Math.max(1, seconds), TimeUnit.SECONDS);
+        } catch (TimeoutException te) {
+            f.cancel(true);
+            throw new TimeoutException(what + " took longer than " + seconds + "s");
+        } catch (ExecutionException ee) {
+            throw ee.getCause() instanceof Exception e ? e : ee;
+        }
+    }
+
+    @jakarta.annotation.PreDestroy
+    void stopSlowSteps() {
+        slowSteps.shutdownNow();
+    }
 
     // ══════════════════════ PUBLIC: ASK ═══════════════════════════════════════
 
@@ -201,20 +271,34 @@ public class SiteAssistantService {
         }
 
         // ── limits that end in a person, not an answer ───────────────────────
-        String ruleType = ruleHandoverType(text);
+        String ruleType = ruleHandoverType(text);     // non-null = a person is needed
+        String needHint = ruleType != null ? ruleType : needOf(text);
         if (s.getVisitorMessages() > 40) {
             return limitReply(newToken, s, asked, "We've covered a lot — the team can take it from here. "
-                    + "Leave your details and they'll reply by email.", ruleType);
+                    + "Leave your details and they'll reply by email.", needHint);
         }
         LocalDateTime dayStart = LocalDate.now().atStartOfDay();
         if (messageRepository.countByRoleSince(SiteChatMessage.ASSISTANT, dayStart) >= dailyAnswerCap) {
             log.warn("[SITE-CHAT] daily answer cap {} reached — offering a person instead", dailyAnswerCap);
             return limitReply(newToken, s, asked, "I can't answer more questions today, but the team can. "
-                    + "Leave your details and they'll reply by email.", ruleType);
+                    + "Leave your details and they'll reply by email.", needHint);
         }
 
         // ── retrieve: the public website only ───────────────────────────────
-        RetrievalService.RetrievalResult rag = retrievalService.retrieve(text, null, WEB, TOP_K);
+        // A search failure (Qdrant or the embedding call down or slow) used to
+        // fail the whole request with a 500. Now the model answers without
+        // sources — it then says it can't find that on the website, and the
+        // visitor is offered a person — and the cause is logged.
+        long started = System.currentTimeMillis();
+        final String query = text;
+        RetrievalService.RetrievalResult rag;
+        try {
+            rag = within(() -> retrievalService.retrieve(query, null, WEB, TOP_K), RETRIEVE_TIMEOUT_SECONDS, "search");
+            if (rag == null) rag = new RetrievalService.RetrievalResult(List.of(), "", List.of());
+        } catch (Exception ex) {
+            log.error("[SITE-CHAT] search failed for session {}: {} — {}", s.getId(), ex.getClass().getSimpleName(), ex.getMessage());
+            rag = new RetrievalService.RetrievalResult(List.of(), "", List.of());
+        }
         Map<String, Citation> labels = new LinkedHashMap<>();       // W1 -> citation
         Map<String, String> labelBySource = new HashMap<>();         // "PAGE:12" -> W1
         Map<Long, String> pageUrls = pageUrls(rag);
@@ -227,8 +311,8 @@ public class SiteAssistantService {
             String label = labelBySource.computeIfAbsent(key, k -> "W" + (labelBySource.size() + 1));
             labels.putIfAbsent(label, new Citation(label, c.sourceRef(), url));
             sources.append('[').append(label).append("] ").append(c.sourceRef() == null ? "" : c.sourceRef())
-                   .append(" — ").append(url).append('\n')
-                   .append(injectionScanner.scan(trim(c.content(), 1800)).sanitised()).append("\n\n");
+                    .append(" — ").append(url).append('\n')
+                    .append(injectionScanner.scan(trim(c.content(), 1800)).sanitised()).append("\n\n");
         }
         String sourcesBlock = sources.length() == 0 ? "(no page of the website matched this question)"
                 : injectionScanner.wrapUntrusted("website-pages", sources.toString().trim());
@@ -236,36 +320,35 @@ public class SiteAssistantService {
         // ── the model ───────────────────────────────────────────────────────
         String answer;
         Boolean confident;
-        boolean aiSuggests = false;
-        String aiType = null, aiReason = null;
+        boolean failed = false;
+        String aiNeed = null;
         Long interactionId = null;
         try {
-            AiChatService.AiResult r = chatService.completeJson(
-                    AiChatService.AiCall.of("site.answer", TaskType.SITE_ASSISTANT_ANSWER)
-                            .tenant(null)
-                            .entity("SITE_CHAT", s.getId())
-                            .chunks(rag.chunkIds())
-                            .var("question", injectionScanner.scan(text).sanitised())
-                            .var("history", history(s.getId(), asked.getId()))
-                            .var("page", req.page() == null || req.page().isBlank() ? "the home page" : trim(req.page(), 200))
-                            .var("today", LocalDate.now().toString())
-                            .var("sources", sourcesBlock));
+            // Built here (history reads the database on this thread); only the
+            // model call runs under the deadline.
+            AiChatService.AiCall call = AiChatService.AiCall.of(ANSWER_PROMPT, TaskType.SITE_ASSISTANT_ANSWER)
+                    .tenant(null)
+                    .entity("SITE_CHAT", s.getId())
+                    .chunks(rag.chunkIds())
+                    .var("question", injectionScanner.scan(text).sanitised())
+                    .var("history", history(s.getId(), asked.getId()))
+                    .var("page", req.page() == null || req.page().isBlank() ? "the home page" : trim(req.page(), 200))
+                    .var("today", LocalDate.now().toString())
+                    .var("sources", sourcesBlock);
+            int left = answerTimeoutSeconds - (int) ((System.currentTimeMillis() - started) / 1000);
+            AiChatService.AiResult r = within(() -> chatService.completeJson(call), left, "answer");
             interactionId = r.interactionId();
             JsonNode json = r.json();
             answer = json == null ? r.content() : json.path("answer").asText(r.content());
             confident = json == null || !json.has("confident") || json.path("confident").asBoolean(true);
-            JsonNode h = json == null ? null : json.path("handover");
-            if (h != null && h.isObject()) {
-                aiSuggests = h.path("suggest").asBoolean(false);
-                aiType = h.path("type").asText(null);
-                aiReason = h.path("reason").asText(null);
-            }
+            aiNeed = json == null ? null : json.path("need").asText(null);
         } catch (Exception ex) {
-            log.warn("[SITE-CHAT] answer failed for session {}: {}", s.getId(), ex.getMessage());
-            answer = "I can't answer that right now. The team can — leave your details and they'll reply by email.";
+            // With the cause, so a provider or parsing fault is visible in the log
+            // rather than looking like "the assistant doesn't know".
+            log.error("[SITE-CHAT] answer failed for session {}: {} — {}", s.getId(), ex.getClass().getSimpleName(), ex.getMessage());
+            answer = "Sorry, I couldn't answer that just now. Please try again in a moment, or talk to a person.";
             confident = null;                 // a fault, not a gap in the website's content
-            aiSuggests = true;
-            aiReason = "assistant unavailable";
+            failed = true;
         }
         answer = BritishSpelling.text(answer == null ? "" : answer.trim());
 
@@ -285,14 +368,15 @@ public class SiteAssistantService {
             confident = false;
         }
 
-        // ── handover decision ───────────────────────────────────────────────
+        // ── handover decision: rules only (see the class comment) ────────────
         int streak = Boolean.FALSE.equals(confident) ? s.getUnansweredStreak() + 1 : 0;
         s.setUnansweredStreak(streak);
         sessionRepository.save(s);
-        boolean suggest = ruleType != null || aiSuggests || streak >= 2;
-        String type = ruleType != null ? ruleType : HANDOVER_TYPES.contains(up(aiType)) ? up(aiType) : "GENERAL";
-        String reason = ruleType != null ? "asked for something the team handles"
-                : streak >= 2 ? "could not answer twice" : aiReason;
+        boolean suggest = ruleType != null || streak >= 2 || failed;
+        String type = ruleType != null ? ruleType
+                : HANDOVER_TYPES.contains(up(aiNeed)) && !"GENERAL".equals(up(aiNeed)) ? up(aiNeed) : needHint;
+        String reason = ruleType != null ? "needs the team"
+                : streak >= 2 ? "could not answer twice" : failed ? "assistant unavailable" : null;
 
         SiteChatMessage reply = messageRepository.save(SiteChatMessage.builder()
                 .sessionId(s.getId()).role(SiteChatMessage.ASSISTANT).body(answer)
@@ -311,17 +395,31 @@ public class SiteAssistantService {
                 new Handover(true, ruleType == null ? "GENERAL" : ruleType, "limit"), null);
     }
 
-    /** The handover type the visitor's own words call for, or null. */
+    /**
+     * When the visitor's own words need a person: they asked for one, or only
+     * a person can do it. Returns the handover type, or null — in which case
+     * the assistant just answers and no offer is made.
+     */
     static String ruleHandoverType(String text) {
-        if (AUDIT_FIRM.matcher(text).find()) return "AUDIT_FIRM";
         if (SUPPORT.matcher(text).find()) return "SUPPORT";
-        if (WANTS_DEMO.matcher(text).find()) return "DEMO";
+        if (WANTS_MEETING.matcher(text).find()) return MENTIONS_DEMO.matcher(text).find() ? "DEMO" : needOf(text);
         if (SALES_ONLY.matcher(text).find()) {
             String t = text.toLowerCase(Locale.ROOT);
             return t.contains("partner") || t.contains("resell") ? "PARTNERSHIP" : "CONTACT_SALES";
         }
-        if (WANTS_PERSON.matcher(text).find()) return "GENERAL";
+        if (WANTS_PERSON.matcher(text).find()) return needOf(text);
         return null;
+    }
+
+    /** The visitor's likely need, only to pre-fill the form's "What do you need?". */
+    static String needOf(String text) {
+        if (AUDIT_FIRM.matcher(text).find()) return "AUDIT_FIRM";
+        if (SUPPORT.matcher(text).find()) return "SUPPORT";
+        if (MENTIONS_DEMO.matcher(text).find()) return "DEMO";
+        String t = text.toLowerCase(Locale.ROOT);
+        if (t.contains("partner") || t.contains("resell")) return "PARTNERSHIP";
+        if (t.contains("pric") || t.contains("quote") || t.contains("cost") || t.contains("plan") || t.contains("sales")) return "CONTACT_SALES";
+        return "GENERAL";
     }
 
     // ══════════════════════ PUBLIC: HANDOVER ══════════════════════════════════
@@ -357,7 +455,7 @@ public class SiteAssistantService {
         String summary = null, topic = null, type = chosen, priority = "NORMAL";
         try {
             AiChatService.AiResult r = chatService.completeJson(
-                    AiChatService.AiCall.of("site.handover", TaskType.SITE_ASSISTANT_SUMMARY)
+                    AiChatService.AiCall.of(HANDOVER_PROMPT, TaskType.SITE_ASSISTANT_SUMMARY)
                             .tenant(null).entity("SITE_CHAT", s.getId())
                             .var("transcript", injectionScanner.wrapUntrusted("website-chat", transcript(msgs)))
                             .var("chosenType", chosen));

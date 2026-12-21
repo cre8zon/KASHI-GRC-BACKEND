@@ -1,5 +1,6 @@
 package com.kashi.grc.collab.controller;
 
+import com.kashi.grc.collab.service.CollabCallChatService;
 import com.kashi.grc.collab.service.CollabMeetingService;
 import com.kashi.grc.collab.service.CollabRequestService;
 import com.kashi.grc.common.dto.ApiResponse;
@@ -7,6 +8,8 @@ import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import lombok.RequiredArgsConstructor;
 import org.springframework.format.annotation.DateTimeFormat;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PatchMapping;
@@ -47,6 +50,7 @@ public class CollabMeetingController {
 
     private final CollabMeetingService service;
     private final CollabRequestService requestService;
+    private final CollabCallChatService chatService;
 
     @GetMapping("/workspaces/{id}/meetings")
     @Operation(summary = "Meetings in a workspace the caller may see")
@@ -55,13 +59,38 @@ public class CollabMeetingController {
     }
 
     @GetMapping("/meetings")
-    @Operation(summary = "Meetings I organise or attend")
+    @Operation(summary = "Meetings I organise or attend — filtered in the database",
+               description = "workspace: a workspace id, or 'internal'. view: MEETINGS (calls only when they have minutes) or CALLS. "
+                       + "q: words in the title. order: asc (default) or desc. limit: at most 1000.")
     public ResponseEntity<ApiResponse<List<Map<String, Object>>>> mine(
             @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate from,
-            @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate to) {
+            @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate to,
+            @RequestParam(required = false) String workspace,
+            @RequestParam(required = false) String view,
+            @RequestParam(required = false) String q,
+            @RequestParam(required = false, defaultValue = "asc") String order,
+            @RequestParam(required = false, defaultValue = "500") int limit) {
+        boolean internalOnly = "internal".equalsIgnoreCase(workspace);
+        Long workspaceId = null;
+        if (!internalOnly && workspace != null && !workspace.isBlank()) {
+            try { workspaceId = Long.parseLong(workspace.trim()); } catch (NumberFormatException ignored) { /* all workspaces */ }
+        }
         return ResponseEntity.ok(ApiResponse.success(service.myMeetings(
-                from == null ? null : from.atStartOfDay(),
-                to == null ? null : to.plusDays(1).atStartOfDay())));
+                from == null ? null : service.startOfDay(from),
+                to == null ? null : service.startOfDay(to.plusDays(1)),
+                workspaceId, internalOnly, view, q, "desc".equalsIgnoreCase(order), limit)));
+    }
+
+    @GetMapping("/meetings/{id}/chat")
+    @Operation(summary = "The call's chat, kept on the meeting")
+    public ResponseEntity<ApiResponse<List<Map<String, Object>>>> chat(@PathVariable Long id) {
+        return ResponseEntity.ok(ApiResponse.success(chatService.list(id)));
+    }
+
+    @PostMapping("/meetings/{id}/chat")
+    @Operation(summary = "Keep messages seen in the call (each kept once; senders checked by the server)")
+    public ResponseEntity<ApiResponse<Map<String, Object>>> recordChat(@PathVariable Long id, @RequestBody Map<String, Object> body) {
+        return ResponseEntity.ok(ApiResponse.success(chatService.record(id, body)));
     }
 
     @GetMapping("/meetings/options")
@@ -105,15 +134,32 @@ public class CollabMeetingController {
     }
 
     @PostMapping("/meetings/{id}/cancel-series")
-    @Operation(summary = "Cancel this and every later occurrence of a repeating meeting")
-    public ResponseEntity<ApiResponse<Map<String, Object>>> cancelSeries(@PathVariable Long id) {
-        return ResponseEntity.ok(ApiResponse.success(service.cancelSeries(id)));
+    @Operation(summary = "End a repeating meeting: cancel the occurrences after this one (includeThis: this one too)")
+    public ResponseEntity<ApiResponse<Map<String, Object>>> cancelSeries(@PathVariable Long id,
+                                                                         @RequestParam(defaultValue = "false") boolean includeThis) {
+        return ResponseEntity.ok(ApiResponse.success(service.cancelSeries(id, includeThis)));
+    }
+
+    @PostMapping("/meetings/{id}/respond")
+    @Operation(summary = "Accept, maybe or decline an invitation")
+    public ResponseEntity<ApiResponse<Map<String, Object>>> respond(@PathVariable Long id, @RequestBody Map<String, Object> body) {
+        return ResponseEntity.ok(ApiResponse.success(service.respond(id, body == null ? null : body.get("response"))));
+    }
+
+    @GetMapping("/meetings/{id}/ics")
+    @Operation(summary = "The meeting as a calendar file (.ics)")
+    public ResponseEntity<byte[]> ics(@PathVariable Long id) {
+        byte[] body = service.icsFor(id).getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        return ResponseEntity.ok()
+                .header(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"meeting-" + id + ".ics\"")
+                .contentType(MediaType.parseMediaType("text/calendar; charset=UTF-8"))
+                .body(body);
     }
 
     @GetMapping("/my-week/extras")
     @Operation(summary = "My meetings in the next 14 days, and requests waiting on me")
     public ResponseEntity<ApiResponse<Map<String, Object>>> myWeekExtras() {
-        LocalDateTime from = LocalDate.now().atStartOfDay();
+        LocalDateTime from = service.startOfDay(service.today());
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("meetings", service.myMeetings(from, from.plusDays(15)));
         out.putAll(requestService.mine());

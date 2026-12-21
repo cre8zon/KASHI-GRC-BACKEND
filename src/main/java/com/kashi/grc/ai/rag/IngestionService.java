@@ -123,7 +123,19 @@ public class IngestionService {
             // 5 ── replace: delete the old generation before writing the new one.
             //      Otherwise an edit that shortens a policy leaves orphan chunks
             //      of deleted text that retrieval will happily surface forever.
-            int deleted = chunkRepository.deleteBySource(req.sourceType(), req.sourceId());
+            //
+            //      By primary key, and only when there is something to delete.
+            //      "delete where source_type=? and source_id=?" locks the index
+            //      GAP even when it matches nothing (a brand-new source), and
+            //      this transaction then holds that lock through the embedding
+            //      call. Two sources indexed side by side (the two AI threads,
+            //      e.g. a website sync of 43 pages) held the same gap, each
+            //      insert waited for the other, and MySQL killed one: every
+            //      second page failed with "Deadlock found". A plain read takes
+            //      no lock; a delete by id locks only those rows.
+            List<Long> oldIds = chunkRepository.findIdsBySource(req.sourceType(), req.sourceId());
+            int deleted = oldIds.size();
+            if (!oldIds.isEmpty()) chunkRepository.deleteAllByIdInBatch(oldIds);
             vectorStore.deleteBySource(req.sourceType().name(), req.sourceId());
             job.setChunksDeleted(deleted);
 

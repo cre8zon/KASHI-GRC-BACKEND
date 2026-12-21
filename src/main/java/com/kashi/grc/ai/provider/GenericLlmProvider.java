@@ -73,6 +73,8 @@ public class GenericLlmProvider implements LlmProvider {
             b.defaultHeader("Authorization", "Bearer " + cfg.getApiKey());
         }
         cfg.getHeaders().forEach(b::defaultHeader);
+        // The configured timeouts, finally applied (see HttpTimeouts).
+        b.requestFactory(HttpTimeouts.factory(cfg.getConnectTimeoutSeconds(), cfg.getReadTimeoutSeconds()));
 
         this.rest = b.build();
     }

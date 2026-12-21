@@ -34,19 +34,29 @@ public class AuditEvidenceReminderScheduler {
     private final NotificationService            notificationService;
     /** Suspended organisations and people are not reminded — they cannot act. */
     private final com.kashi.grc.common.security.AccountAccessService accountAccess;
+    /** Each organisation is reminded at 08:00 in its own time zone. */
+    private final com.kashi.grc.common.time.TimeZoneService zones;
 
-    @Scheduled(cron = "0 0 8 * * *")   // 08:00 daily
+    // 08:00 every morning in each ORGANISATION's time zone — it used to be
+    // 08:00 on the server's clock (UTC), 13:30 in India. Runs hourly and takes
+    // the organisations where it is 8 o'clock, each with its own "today".
+    @Scheduled(cron = "0 0 * * * *")
     public void sendEvidenceReminders() {
-        log.info("[AUDIT-REMINDER] Running evidence due date reminder check");
+        java.util.Map<Long, LocalDate> todayOf = new java.util.HashMap<>();
+        for (com.kashi.grc.common.time.TimeZoneService.LocalHour h : zones.tenantsAtHour(8)) todayOf.put(h.tenantId(), h.today());
+        if (todayOf.isEmpty()) return;
+        log.info("[AUDIT-REMINDER] Running evidence due date reminder check | organisations={}", todayOf.size());
         try {
-            LocalDate today    = LocalDate.now();
-            LocalDate deadline = today.plusDays(3);
-
+            // Widest window any of them needs; each control is then judged by its own organisation's today.
+            LocalDate latest = todayOf.values().stream().max(LocalDate::compareTo).orElse(LocalDate.now());
             List<AuditControlInstance> dueSoon =
-                    controlInstanceRepository.findDueForEvidenceReminder(deadline);
+                    controlInstanceRepository.findDueForEvidenceReminder(latest.plusDays(3));
 
             int reminded = 0;
             for (AuditControlInstance ctrl : dueSoon) {
+                LocalDate today = todayOf.get(ctrl.getTenantId());
+                if (today == null) continue;                                  // not 8 o'clock there
+                if (ctrl.getEvidenceDueDate().isAfter(today.plusDays(3))) continue;
                 if (!accountAccess.userOperating(ctrl.getAuditeeAssignedUserId(), ctrl.getTenantId())) continue;
                 LocalDate due     = ctrl.getEvidenceDueDate();
                 boolean   overdue = due.isBefore(today);
@@ -71,11 +81,10 @@ public class AuditEvidenceReminderScheduler {
                 reminded++;
             }
 
-            log.info("[AUDIT-REMINDER] Sent {} evidence reminder(s) | today={} | window=+3d",
-                    reminded, today);
+            log.info("[AUDIT-REMINDER] Sent {} evidence reminder(s) | window=+3d", reminded);
 
         } catch (Exception e) {
             log.error("[AUDIT-REMINDER] Reminder job failed: {}", e.getMessage(), e);
         }
     }
-}
+}
