@@ -10,7 +10,7 @@ import java.util.Optional;
 /**
  * Simple derived queries only — list/filter/sort via DbRepository (Criteria API).
  */
-public interface VendorRepository extends JpaRepository<Vendor, Long> {
+public interface VendorRepository extends JpaRepository<Vendor, Long>, VendorRepositoryCustom {
 
     Optional<Vendor> findByIdAndTenantIdAndIsDeletedFalse(Long id, Long tenantId);
 

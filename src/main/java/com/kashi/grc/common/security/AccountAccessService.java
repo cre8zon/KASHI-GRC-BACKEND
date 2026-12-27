@@ -115,21 +115,41 @@ public class AccountAccessService {
             return Verdict.blocked(ACCOUNT_GONE, "Your session is no longer valid. Please sign in again.");
         }
         Verdict own = userVerdict(user);
-        if (own.blocked()) return own;
+        if (own.blocked()) {
+            log.info("[ACCESS] Refused userId={} — own status {}", userId, user.getStatus());
+            return own;
+        }
 
         if (user.getVendorId() != null) {
             Vendor vendor = vendorRepository.findById(user.getVendorId()).orElse(null);
             if (vendor != null && vendor.getStatus() != null
                     && VENDOR_BLOCKED.contains(vendor.getStatus().toUpperCase())) {
-                return Verdict.blocked(VENDOR_SUSPENDED,
-                        "Your company's access has been suspended by the organisation you work with. "
-                                + "Contact them to restore it.");
+                // Say which company, which organisation, and whether it was a
+                // pause (suspended) or the end of the relationship (offboarded).
+                // The code stays AUTH_VENDOR_SUSPENDED for both: the client
+                // already signs out on it.
+                String org = (vendor.getTenantId() == null ? java.util.Optional.<Tenant>empty()
+                        : tenantRepository.findById(vendor.getTenantId())).map(Tenant::getName)
+                        .orElse("the organisation you work with");
+                boolean offboarded = "TERMINATED".equalsIgnoreCase(vendor.getStatus());
+                log.info("[ACCESS] Refused userId={} — vendor {} ({}) is {} in tenant {}",
+                        userId, vendor.getId(), vendor.getName(), vendor.getStatus(), vendor.getTenantId());
+                return Verdict.blocked(VENDOR_SUSPENDED, offboarded
+                        ? vendor.getName() + " was offboarded by " + org
+                                + ", so its people can no longer sign in. Contact " + org + " if you still work together."
+                        : vendor.getName() + "'s access has been suspended by " + org
+                                + ". Contact them to restore it.");
             }
         }
 
         Long tid = tenantId != null ? tenantId : user.getTenantId();
         Tenant tenant = tid == null ? null : tenantRepository.findById(tid).orElse(null);
-        return tenant == null ? Verdict.FULL : tenantVerdict(tenant);
+        Verdict tv = tenant == null ? Verdict.FULL : tenantVerdict(tenant);
+        if (tv.blocked()) {
+            log.info("[ACCESS] Refused userId={} — organisation {} ({}) is {}",
+                    userId, tenant.getId(), tenant.getName(), tenant.getStatus());
+        }
+        return tv;
     }
 
     /** The user's own status — also used by sign-in, before a session exists. */
@@ -146,19 +166,19 @@ public class AccountAccessService {
     public Verdict tenantVerdict(Tenant tenant) {
         String status = tenant.getStatus() == null ? "ACTIVE" : tenant.getStatus().toUpperCase();
         if (TENANT_BLOCKED.contains(status)) {
-            return Verdict.blocked(TENANT_SUSPENDED, "Your organisation's account is closed. Contact Kashiguard support.");
+            return Verdict.blocked(TENANT_SUSPENDED, tenant.getName() + "'s KashiGuard account is closed. Contact KashiGuard support.");
         }
         if (!"SUSPENDED".equals(status)) return Verdict.FULL;
 
         LocalDateTime until = graceEnd(tenant);
         if (until != null && LocalDateTime.now().isBefore(until)) {
             return new Verdict(Access.READ_ONLY, TENANT_READ_ONLY,
-                    "Your organisation's account is suspended. You can view and export until "
+                    tenant.getName() + "'s KashiGuard account is suspended. You can view and export until "
                             + until.toLocalDate() + "; changes are switched off.",
                     until);
         }
         return Verdict.blocked(TENANT_SUSPENDED,
-                "Your organisation's account is suspended. Contact Kashiguard support to restore access.");
+                tenant.getName() + "'s KashiGuard account is suspended. Contact KashiGuard support to restore access.");
     }
 
     /** When the read-only grace ends for a suspended tenant (null when unknown → blocked). */

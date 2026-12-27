@@ -279,6 +279,24 @@ public class EnquiryService {
         enquiryRepository.save(e);
     }
 
+    /**
+     * The team emailed the enquirer from the inbox (EnquiryReplyService sends
+     * first; this runs only once SES has accepted it). Recorded like a chat
+     * reply: the first one starts the response clock and moves New → In progress.
+     */
+    @Transactional
+    public void recordEmailReply(Long enquiryId, String subject, String body, Long actorId) {
+        Enquiry e = require(enquiryId);
+        activity(e, "EMAIL", "Replied by email — " + trim(subject, 300) + "\n\n" + trim(body, 10_000), null, null, actorId);
+        firstResponse(e);
+        if ("NEW".equals(e.getStatus())) {
+            activity(e, "STATUS", null, "NEW", "IN_PROGRESS", actorId);
+            e.setStatus("IN_PROGRESS");
+        }
+        touch(e);
+        enquiryRepository.save(e);
+    }
+
     /** The visitor wrote again in the chat after it was handed over. */
     @Transactional
     public void recordChatFollowUp(Long enquiryId, String body) {
@@ -377,7 +395,7 @@ public class EnquiryService {
         Map<Long, String> users = userNames(rows.stream().map(Enquiry::getAssignedTo).filter(Objects::nonNull).collect(Collectors.toSet()));
         Set<Long> tenantIds = new HashSet<>();
         rows.forEach(x -> { if (x.getConvertedTenantId() != null) tenantIds.add(x.getConvertedTenantId());
-                            if (x.getMatchedTenantId() != null) tenantIds.add(x.getMatchedTenantId()); });
+            if (x.getMatchedTenantId() != null) tenantIds.add(x.getMatchedTenantId()); });
         Map<Long, String> tenants = tenantNames(tenantIds);
 
         Map<String, Object> pagination = new LinkedHashMap<>();
@@ -627,7 +645,7 @@ public class EnquiryService {
         m.put("message", e.getMessage());
         m.put("source", e.getReferralCode() != null ? "Referral " + e.getReferralCode()
                 : e.getUtmSource() != null ? e.getUtmSource() + (e.getUtmCampaign() == null ? "" : " / " + e.getUtmCampaign())
-                : e.getSourcePage());
+                  : e.getSourcePage());
         m.put("existingCustomer", e.getMatchedTenantId() != null);
         m.put("duplicate", e.getDuplicateOfId() != null);
         return m;
@@ -672,8 +690,8 @@ public class EnquiryService {
         String medium = e.getUtmMedium() == null ? "" : e.getUtmMedium().toLowerCase();
         String channel = e.getReferralCode() != null ? "AUDIT_FIRM_CHANNEL"
                 : Set.of("cpc", "ppc", "paid", "paidsocial", "paid_social", "display", "ads").contains(medium) ? "PAID_ADS"
-                : "PARTNERSHIP".equals(e.getEnquiryType()) ? "PARTNER"
-                : "INBOUND";
+                  : "PARTNERSHIP".equals(e.getEnquiryType()) ? "PARTNER"
+                    : "INBOUND";
         String motion = e.getReferralCode() != null ? "AUDIT_FIRM_CHANNEL" : "SALES_LED";
 
         Map<String, Object> admin = new LinkedHashMap<>();

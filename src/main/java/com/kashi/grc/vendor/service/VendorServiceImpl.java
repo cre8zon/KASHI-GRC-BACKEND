@@ -54,6 +54,9 @@ public class VendorServiceImpl implements VendorService {
     private final UserService            userService;
     private final RoleRepository         roleRepository;
     private final com.kashi.grc.usermanagement.repository.UserRepository userRepository;
+    private final VendorProfileService   profileService;
+    private final VendorWorkflowChooser  workflowChooser;
+    private final com.kashi.grc.vendor.library.service.VendorLibraryService libraryService;
 
     @PersistenceContext
     private EntityManager entityManager;
@@ -101,12 +104,26 @@ public class VendorServiceImpl implements VendorService {
                 // from the moment they're onboarded; status drives UI actions like Suspend.
                 .status("ACTIVE")
                 .build();
+        // Category, owners, DPA and trust centre. Built as a map so onboarding
+        // goes through the same checks as the edit form.
+        Map<String, Object> profile = new java.util.HashMap<>();
+        profile.put("category",        req.getCategory());
+        profile.put("businessOwnerId", req.getBusinessOwnerId());
+        profile.put("securityOwnerId", req.getSecurityOwnerId());
+        profile.put("dpaStatus",       req.getDpaStatus());
+        profile.put("trustCenterUrl",  req.getTrustCenterUrl());
+        profileService.apply(vendor, profile);
+        // The Vendor Library: the chosen entry, or a match on the website's
+        // domain, fills public facts the form left blank and links the two.
+        libraryService.linkOnOnboarding(vendor, req.getLibraryEntryId());
+        profileService.applyDefaults(vendor);
         vendorRepository.save(vendor);
 
         // ── 2. Calculate risk score ───────────────────────────────────
-        BigDecimal riskScore = riskService.calculate(
-                req.getDataAccessLevel(), req.getRiskClassification(),
-                req.getCriticality(), req.getIndustry());
+        // The organisation's own rubric when it has one (the default otherwise).
+        BigDecimal riskScore = riskService.calculate(tenantId,
+                vendor.getDataAccessLevel(), vendor.getRiskClassification(),
+                vendor.getCriticality(), vendor.getIndustry(), vendor.getRiskFactorsJson());
         vendor.setCurrentRiskScore(riskScore);
         vendorRepository.save(vendor);
 
@@ -165,7 +182,10 @@ public class VendorServiceImpl implements VendorService {
         entityManager.flush();
 
         StartWorkflowRequest wfReq = new StartWorkflowRequest();
-        wfReq.setWorkflowId(resolveWorkflowId(req.getWorkflowId(), tenantId));
+        // Explicit choice, else the vendor's tier's workflow, else the default.
+        Long chosenWorkflow = req.getWorkflowId() != null ? req.getWorkflowId()
+                : workflowChooser.forVendor(vendor).orElse(null);
+        wfReq.setWorkflowId(resolveWorkflowId(chosenWorkflow, tenantId));
         wfReq.setEntityId(vendor.getId());
         wfReq.setEntityType("VENDOR");
         wfReq.setPriority("MEDIUM");
@@ -243,10 +263,18 @@ public class VendorServiceImpl implements VendorService {
                         + "Publish a TPRM workflow blueprint, or pass workflowId explicitly.");
     }
 
+    /**
+     * Highest version; on a tie, the OLDEST workflow. With more than one
+     * active VENDOR blueprint (e.g. the low-risk one next to the main TPRM
+     * workflow) "max" alone returned whichever row the database listed first.
+     * The oldest is the one onboarding has always used, so the default stays
+     * put; the others are chosen explicitly (Start workflow on the vendor).
+     */
     private Long highestVersion(java.util.List<Workflow> candidates) {
         return candidates.stream()
                 .max(java.util.Comparator.comparing(Workflow::getVersion,
-                        java.util.Comparator.nullsFirst(java.util.Comparator.naturalOrder())))
+                                java.util.Comparator.nullsFirst(java.util.Comparator.<Integer>naturalOrder()))
+                        .thenComparing(Workflow::getId, java.util.Comparator.reverseOrder()))
                 .map(Workflow::getId)
                 .orElse(null);
     }

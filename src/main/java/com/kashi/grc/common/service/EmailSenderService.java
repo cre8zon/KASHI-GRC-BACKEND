@@ -65,6 +65,15 @@ public class EmailSenderService {
      * @throws MailDeliveryException on any SES API failure
      */
     public void sendMailSync(String subject, String body, String mimeType, String email) {
+        sendMailSync(subject, body, mimeType, email, null);
+    }
+
+    /**
+     * Same send, with a Reply-To address: the email still comes from
+     * app.mail.from (noreply@…), but the recipient's "Reply" goes to replyTo.
+     * Null or blank replyTo = no Reply-To header, exactly as before.
+     */
+    public void sendMailSync(String subject, String body, String mimeType, String email, String replyTo) {
         try {
             List<String> recipients = parseRecipients(email);
             if (recipients.isEmpty()) {
@@ -80,9 +89,13 @@ public class EmailSenderService {
                 bodyPayload = Body.builder().text(Content.builder().data(body).build()).build();
             }
 
-            SendEmailRequest request = SendEmailRequest.builder()
+            SendEmailRequest.Builder builder = SendEmailRequest.builder()
                     .fromEmailAddress(formattedFrom)
-                    .destination(Destination.builder().toAddresses(recipients).build())
+                    .destination(Destination.builder().toAddresses(recipients).build());
+            if (replyTo != null && !replyTo.isBlank()) {
+                builder.replyToAddresses(parseRecipients(replyTo));
+            }
+            SendEmailRequest request = builder
                     .content(EmailContent.builder()
                             .simple(software.amazon.awssdk.services.sesv2.model.Message.builder() // <-- Yahan fully qualified name use karein
                                     .subject(Content.builder().data(subject).build())
@@ -208,6 +221,21 @@ public class EmailSenderService {
     // did. Every outcome now lands in email_log (SENT, or FAILED with SES's
     // own reason) like the Kafka path's sends, so "why didn't they get it?"
     // has an answer in one query or on /v1/admin/email/diagnose.
+
+    /**
+     * Send now, on this thread, record the outcome in email_log, and THROW on
+     * failure, for a person pressing Send who must be told if it didn't go
+     * (an enquiry reply). Not for bulk or background mail.
+     */
+    public void sendNowAndRecord(String subject, String body, String mimeType, String email, String replyTo) {
+        try {
+            sendMailSync(subject, body, mimeType, email, replyTo);
+            record(email, subject, EmailLog.Status.SENT, null);
+        } catch (MailDeliveryException e) {
+            record(email, subject, EmailLog.Status.FAILED, e.getMessage());
+            throw e;
+        }
+    }
 
     @Async
     public void sendMail(String subject, String body, String mimeType, String email) {

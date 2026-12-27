@@ -73,4 +73,21 @@ public class VendorResponse {
      * is still set (it points to the cancelled instance on the cycle record).
      */
     private String workflowInstanceStatus;
+
+    // ── Ownership, category and privacy ─────────────────────────────────
+    private String     category;
+    private Long       businessOwnerId;
+    private String     businessOwnerName;
+    private Long       securityOwnerId;
+    private String     securityOwnerName;
+    private String     dpaStatus;
+    private java.time.LocalDate dpaSignedOn;
+    private String     trustCenterUrl;
+
+    // ── Vendor Library ───────────────────────────────────────────────────
+    private Long       libraryEntryId;
+    /** The vendor runs a published trust centre on KashiGuard. */
+    private Boolean    onKashiGuard;
+    /** Public address of that trust centre. */
+    private String     kashiGuardTrustUrl;
 }

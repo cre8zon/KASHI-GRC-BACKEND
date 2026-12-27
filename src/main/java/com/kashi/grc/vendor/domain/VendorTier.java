@@ -25,4 +25,12 @@ public class VendorTier extends TenantAwareEntity {
 
     @Column(name = "description", columnDefinition = "TEXT")
     private String description;
+
+    /**
+     * The workflow blueprint vendors in this tier go through when nobody picks
+     * one (onboarding, "Start assessments", the Start workflow dialog's default).
+     * Null keeps the organisation's default VENDOR workflow.
+     */
+    @Column(name = "workflow_id")
+    private Long workflowId;
 }

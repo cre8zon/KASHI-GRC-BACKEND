@@ -143,7 +143,9 @@ public class AssessmentController {
     private final com.kashi.grc.document.repository.DocumentLinkRepository documentLinkRepository;
     private final com.kashi.grc.comment.repository.EntityCommentRepository entityCommentRepository;
     private final com.kashi.grc.assessment.service.AssessmentScoreSyncService scoreSyncService;
-    private final com.kashi.grc.assessment.repository.AssessmentReportRepository reportRepository;
+    // A tier's "requires SOC 2 / ISO 27001" is checked before the CISO's final approval.
+    private final com.kashi.grc.vendor.service.VendorCertificateService certificateService;
+    private final AssessmentReportRepository reportRepository;
 
     // ── 9.1 Execute Assessment (logic unchanged) ───────────────────────────────
 
@@ -1822,7 +1824,7 @@ public class AssessmentController {
                 .toList();
 
         if (!needEvidence.isEmpty()) {
-            java.util.Set<Long> haveEvidence = documentLinkRepository
+            Set<Long> haveEvidence = documentLinkRepository
                     .findByEntityTypeAndEntityIdIn("QUESTION_RESPONSE", needEvidence)
                     .stream()
                     .map(com.kashi.grc.document.domain.DocumentLink::getEntityId)
@@ -3204,8 +3206,9 @@ public class AssessmentController {
         String suggested = pct == null ? null
                 : pct >= 80 ? "LOW" : pct >= 60 ? "MEDIUM" : pct >= 40 ? "HIGH" : "CRITICAL";
 
-        Map<String, Object> out = new java.util.LinkedHashMap<>();
+        Map<String, Object> out = new LinkedHashMap<>();
         out.put("assessmentId",        assessmentId);
+        out.put("vendorId",            assessment.getVendorId());   // the rating dialog's certificate check
         out.put("earnedScore",         e);
         out.put("possibleScore",       p);
         out.put("compliancePct",       pct);
@@ -3232,7 +3235,10 @@ public class AssessmentController {
             @PathVariable Long assessmentId,
             @RequestParam Long taskId) {
         Long userId = utilityService.getLoggedInDataContext().getId();
-        loadAssessmentInTenant(assessmentId);
+        VendorAssessment approved = loadAssessmentInTenant(assessmentId);
+        // The vendor's tier may require a current SOC 2 report / ISO 27001
+        // certificate; refuse the final approval until it is on file.
+        certificateService.requireForApproval(approved.getTenantId(), approved.getVendorId());
         eventPublisher.publishEvent(
                 com.kashi.grc.workflow.event.TaskSectionEvent.sectionDone(
                         "CISO_APPROVED", taskId, userId, "VENDOR_ASSESSMENT", assessmentId));
@@ -3277,6 +3283,9 @@ public class AssessmentController {
             throw new BusinessException("INVALID_RISK_RATING",
                     "riskRating must be one of: LOW, MEDIUM, HIGH, CRITICAL");
         }
+        // Assigning the rating is also the approval (see below), so the same
+        // certificate rule applies here — checked before anything is saved.
+        certificateService.requireForApproval(assessment.getTenantId(), assessment.getVendorId());
         assessment.setRiskRating(riskRating.toUpperCase());
         assessmentRepository.save(assessment);
         // Earned and possible together, so the score saved with the rating is

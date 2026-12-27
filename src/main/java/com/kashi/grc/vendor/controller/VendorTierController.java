@@ -29,18 +29,22 @@ public class VendorTierController {
     private final VendorTierRepository vendorTierRepository;
     private final DbRepository         dbRepository;
     private final UtilityService       utilityService;
+    private final com.kashi.grc.common.security.PermissionGate permissionGate;
+    private final com.kashi.grc.vendor.service.VendorWorkflowChooser workflowChooser;
 
     @PostMapping
     @Operation(summary = "Create a vendor tier")
     public ResponseEntity<ApiResponse<VendorTierResponse>> createTier(
             @Valid @RequestBody VendorTierRequest req) {
         Long tenantId = utilityService.getLoggedInDataContext().getTenantId();
+        permissionGate.require("vendor.lifecycle");
         VendorTier tier = VendorTier.builder()
                 .tenantId(tenantId).tierName(req.getTierName())
                 .assessmentFrequencyMonths(req.getAssessmentFrequencyMonths())
                 .requiresSoc2(Boolean.TRUE.equals(req.getRequiresSoc2()))
                 .requiresIso27001(Boolean.TRUE.equals(req.getRequiresIso27001()))
                 .description(req.getDescription())
+                .workflowId(workflowChooser.checkedWorkflowId(req.getWorkflowId(), tenantId))
                 .build();
         vendorTierRepository.save(tier);
         return ResponseEntity.status(HttpStatus.CREATED).body(ApiResponse.success(toResponse(tier)));
@@ -74,8 +78,10 @@ public class VendorTierController {
     public ResponseEntity<ApiResponse<VendorTierResponse>> updateTier(
             @PathVariable Long tierId, @RequestBody VendorTierRequest req) {
         Long tenantId = utilityService.getLoggedInDataContext().getTenantId();
+        permissionGate.require("vendor.lifecycle");
         VendorTier tier = vendorTierRepository.findByIdAndTenantId(tierId, tenantId)
                 .orElseThrow(() -> new ResourceNotFoundException("VendorTier", tierId));
+        if (req.getWorkflowId() != null) tier.setWorkflowId(workflowChooser.checkedWorkflowId(req.getWorkflowId(), tenantId));
         if (req.getTierName()                   != null) tier.setTierName(req.getTierName());
         if (req.getAssessmentFrequencyMonths()  != null) tier.setAssessmentFrequencyMonths(req.getAssessmentFrequencyMonths());
         if (req.getRequiresSoc2()               != null) tier.setRequiresSoc2(req.getRequiresSoc2());
@@ -91,6 +97,7 @@ public class VendorTierController {
                 .assessmentFrequencyMonths(t.getAssessmentFrequencyMonths())
                 .requiresSoc2(t.isRequiresSoc2()).requiresIso27001(t.isRequiresIso27001())
                 .description(t.getDescription()).createdAt(t.getCreatedAt())
+                .workflowId(t.getWorkflowId()).workflowName(workflowChooser.nameOf(t.getWorkflowId()))
                 .build();
     }
 }

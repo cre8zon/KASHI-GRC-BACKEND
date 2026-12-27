@@ -45,12 +45,24 @@ final class GoogleWorkspaceAuth {
     static final String DIR_BASE = "https://admin.googleapis.com/admin/directory/v1";
     static final String USER_READONLY_SCOPE =
             "https://www.googleapis.com/auth/admin.directory.user.readonly";
+    /** Read users' OAuth tokens (third-party app grants) — vendor discovery. */
+    static final String USER_SECURITY_SCOPE =
+            "https://www.googleapis.com/auth/admin.directory.user.security";
 
     /** Sign the SA assertion JWT and exchange it for an access token.
      *  Accepts the WHOLE downloaded service-account JSON (serviceAccountJson) plus
      *  the super-admin to impersonate (adminEmail) — matching the connect form.
      *  Also tolerates pre-split fields (clientEmail/privateKey/delegatedAdmin). */
     static String accessToken(JsonNode auth, RestTemplate rt) {
+        return accessToken(auth, rt, USER_READONLY_SCOPE);
+    }
+
+    /**
+     * Same, for other read-only scopes (space separated). Vendor discovery
+     * asks for USER_READONLY_SCOPE plus USER_SECURITY_SCOPE; each scope must
+     * also be listed on the service account's domain-wide delegation.
+     */
+    static String accessToken(JsonNode auth, RestTemplate rt, String scopes) {
         try {
             String clientEmail, pemKey, delegatedAdmin;
 
@@ -76,7 +88,7 @@ final class GoogleWorkspaceAuth {
 
             String assertion = Jwts.builder()
                     .setIssuer(clientEmail)
-                    .claim("scope", USER_READONLY_SCOPE)
+                    .claim("scope", scopes)
                     .setAudience("https://oauth2.googleapis.com/token")
                     .setSubject(delegatedAdmin)                 // impersonate super-admin
                     .setIssuedAt(Date.from(now))

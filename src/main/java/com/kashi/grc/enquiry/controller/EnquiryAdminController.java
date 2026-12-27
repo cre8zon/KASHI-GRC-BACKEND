@@ -34,6 +34,7 @@ public class EnquiryAdminController {
     static final String MANAGE = "hasAuthority('" + EnquiryService.PERM_MANAGE + "')";
 
     private final EnquiryService enquiryService;
+    private final com.kashi.grc.enquiry.service.EnquiryReplyService replyService;
     private final UtilityService utilityService;
 
     @GetMapping
@@ -89,6 +90,23 @@ public class EnquiryAdminController {
     public ApiResponse<Map<String, Object>> note(@PathVariable Long id, @RequestBody Map<String, Object> body) {
         Object text = body.get("body");
         return ApiResponse.success(enquiryService.addNote(id, text == null ? null : text.toString(), actor()));
+    }
+
+    @GetMapping("/{id}/reply-presets")
+    @PreAuthorize(MANAGE)
+    @Operation(summary = "Ready-made replies filled in for this enquiry, the default subject and the Reply-To address")
+    public ApiResponse<Map<String, Object>> replyPresets(@PathVariable Long id) {
+        return ApiResponse.success(replyService.presets(id, actor()));
+    }
+
+    @PostMapping("/{id}/reply")
+    @PreAuthorize(MANAGE)
+    @Operation(summary = "Email the enquirer (sent first; recorded on the enquiry only if the mail service accepted it)")
+    public ApiResponse<Map<String, Object>> reply(@PathVariable Long id, @RequestBody Map<String, Object> body) {
+        Object subject = body.get("subject");
+        Object text = body.get("body");
+        return ApiResponse.success(replyService.reply(id, subject == null ? null : subject.toString(),
+                text == null ? null : text.toString(), actor()));
     }
 
     @PostMapping("/{id}/link-tenant")

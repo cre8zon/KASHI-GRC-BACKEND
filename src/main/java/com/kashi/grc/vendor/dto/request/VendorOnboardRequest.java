@@ -48,4 +48,13 @@ public class VendorOnboardRequest {
      * active VENDOR workflow — see resolveWorkflowId there.
      */
     public Long workflowId;
+
+    // Ownership, category and privacy — all optional; see VendorProfileService.
+    public String category;
+    public Long   businessOwnerId;
+    public Long   securityOwnerId;
+    public String dpaStatus;
+    public String trustCenterUrl;
+    /** Chosen from the Vendor Library; otherwise matched by website domain. */
+    public Long   libraryEntryId;
 }
