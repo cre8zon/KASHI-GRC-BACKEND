@@ -39,6 +39,7 @@ public class TenantProvisioningController {
         return ApiResponse.success(provisioningService.availability(name, code, adminEmail));
     }
 
+    @ResponseStatus(HttpStatus.CREATED)
     @PostMapping("/provision")
     @Operation(summary = "Create a tenant, its first administrator and its first subscription in one transaction")
     public ResponseEntity<ApiResponse<Map<String, Object>>> provision(@RequestBody TenantProvisionRequest req) {

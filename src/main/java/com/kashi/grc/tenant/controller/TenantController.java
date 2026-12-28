@@ -55,6 +55,7 @@ public class TenantController {
     private static final java.util.Set<String> TENANT_STATUSES = java.util.Set.of("ACTIVE", "TRIAL", "SUSPENDED");
 
     // ── CREATE ────────────────────────────────────────────────────
+    @ResponseStatus(HttpStatus.CREATED)
     @PostMapping
     @Operation(summary = "Create a new tenant")
     public ResponseEntity<ApiResponse<TenantResponse>> createTenant(

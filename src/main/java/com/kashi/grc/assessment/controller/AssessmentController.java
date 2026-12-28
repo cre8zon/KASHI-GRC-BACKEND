@@ -149,6 +149,7 @@ public class AssessmentController {
 
     // ── 9.1 Execute Assessment (logic unchanged) ───────────────────────────────
 
+    @ResponseStatus(HttpStatus.CREATED)
     @PostMapping("/v1/workflows/tasks/{taskId}/execute-assessment")
     @Transactional
     @Operation(summary = "System: snapshot template into instances, create assessment, advance workflow")
@@ -808,6 +809,7 @@ public class AssessmentController {
 
     // ── 9.6 Add Comment (logic unchanged) ─────────────────────────────────────
 
+    @ResponseStatus(HttpStatus.CREATED)
     @PostMapping("/v1/assessments/responses/{responseId}/comments")
     @Operation(summary = "Add a comment to a response")
     public ResponseEntity<ApiResponse<CommentResponse>> addComment(
@@ -4201,10 +4203,24 @@ public class AssessmentController {
     // ── Template Selection — GET candidates ───────────────────────────────────
 
     /**
+     * Who may see and choose the assessment template for a vendor workflow.
+     * Organisation side only: this is the buyer's decision, never the vendor's.
+     */
+    private void requireTemplateSelection() {
+        if (permissionGate.isPlatform()) return;
+        permissionGate.require("vendor.template_selection");
+        if (!permissionGate.has("SIDE_ORGANIZATION")) {
+            throw new BusinessException("ACCESS_DENIED",
+                    "Only the organisation can choose the assessment template.",
+                    HttpStatus.FORBIDDEN);
+        }
+    }
+
+    /**
      * Returns the pending template selection for a workflow instance.
      * Called by the "Select Assessment Template" task page on load.
      *
-     * Access: ORG_ADMIN and ORG_OWNER only — vendor-side users never see this step.
+     * Access: organisation-side holders of vendor.template_selection — vendor-side users never see this step.
      *
      * Response includes:
      *   - riskTierLabel   — LOW / MEDIUM / HIGH / CRITICAL
@@ -4213,22 +4229,18 @@ public class AssessmentController {
      *   - selectedTemplateId — null until selection made (or pre-filled for single candidate)
      */
     @GetMapping("/v1/assessments/template-selection")
-    @Operation(summary = "ORG_ADMIN/ORG_OWNER: get pending template candidates for a workflow instance")
+    @Operation(summary = "Get pending template candidates for a workflow instance (vendor.template_selection)")
     public ResponseEntity<ApiResponse<Map<String, Object>>> getTemplateSelection(
             @RequestParam Long workflowInstanceId) {
 
         User currentUser = utilityService.getLoggedInDataContext();
 
-        // ── Role guard: only ORG_ADMIN / ORG_OWNER ───────────────────────────
-        boolean isOrgAdmin = currentUser.getRoles().stream().anyMatch(r -> {
-            String name = r.getName() != null ? r.getName() : "";
-            return "ORG_ADMIN".equals(name) || "ORG_OWNER".equals(name);
-        });
-        if (!isOrgAdmin) {
-            throw new BusinessException("ACCESS_DENIED",
-                    "Only ORG_ADMIN or ORG_OWNER can access the template selection.",
-                    HttpStatus.FORBIDDEN);
-        }
+        // ── Permission guard (was: role names ORG_ADMIN / ORG_OWNER) ─────────
+        // vendor.template_selection is the permission the vendor workflow
+        // actions (Start / Restart workflow) are already gated on, so the
+        // people who start the workflow are the people who pick its template.
+        // A renamed or new organisation role works once it holds the grant.
+        requireTemplateSelection();
 
         VendorTemplateSelection selection = templateSelectionRepository
                 .findByWorkflowInstanceId(workflowInstanceId)
@@ -4275,30 +4287,27 @@ public class AssessmentController {
      *
      * Body: { workflowInstanceId, selectedTemplateId }
      *
-     * Access: ORG_ADMIN and ORG_OWNER only.
+     * Access: organisation-side holders of vendor.template_selection.
      */
     @PostMapping("/v1/assessments/template-selection/select")
     @Transactional
-    @Operation(summary = "ORG_ADMIN/ORG_OWNER: submit the chosen assessment template")
+    @Operation(summary = "Submit the chosen assessment template (vendor.template_selection)")
     public ResponseEntity<ApiResponse<Map<String, Object>>> selectTemplate(
             @RequestBody Map<String, Object> req) {
 
         Long userId = utilityService.getLoggedInDataContext().getId();
         User currentUser = utilityService.getLoggedInDataContext();
 
-        // ── Role guard: only ORG_ADMIN / ORG_OWNER ───────────────────────────
-        boolean isOrgAdmin = currentUser.getRoles().stream().anyMatch(r -> {
-            String name = r.getName() != null ? r.getName() : "";
-            return "ORG_ADMIN".equals(name) || "ORG_OWNER".equals(name);
-        });
-        if (!isOrgAdmin) {
-            throw new BusinessException("ACCESS_DENIED",
-                    "Only ORG_ADMIN or ORG_OWNER can select the assessment template.",
-                    HttpStatus.FORBIDDEN);
-        }
+        // ── Permission guard (was: role names ORG_ADMIN / ORG_OWNER) ─────────
+        // vendor.template_selection is the permission the vendor workflow
+        // actions (Start / Restart workflow) are already gated on, so the
+        // people who start the workflow are the people who pick its template.
+        // A renamed or new organisation role works once it holds the grant.
+        requireTemplateSelection();
 
-        Long workflowInstanceId = Long.parseLong(req.get("workflowInstanceId").toString());
-        Long selectedTemplateId = Long.parseLong(req.get("selectedTemplateId").toString());
+        // Missing / non-numeric ids were a 500 (test report F-02); now 422.
+        Long workflowInstanceId = com.kashi.grc.common.util.RequestBodies.requireLong(req, "workflowInstanceId");
+        Long selectedTemplateId = com.kashi.grc.common.util.RequestBodies.requireLong(req, "selectedTemplateId");
 
         VendorTemplateSelection selection = templateSelectionRepository
                 .findByWorkflowInstanceId(workflowInstanceId)

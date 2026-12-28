@@ -84,6 +84,7 @@ public class WorkflowInstanceController {
     // INSTANCE MANAGEMENT
     // ══════════════════════════════════════════════════════════════
 
+    @ResponseStatus(HttpStatus.CREATED)
     @PostMapping
     @Operation(summary = "Start a workflow instance for a business entity")
     public ResponseEntity<ApiResponse<WorkflowInstanceResponse>> start(
@@ -386,6 +387,7 @@ public class WorkflowInstanceController {
         return ResponseEntity.ok(ApiResponse.success(service.getTasksForStepInstance(stepInstanceId)));
     }
 
+    @ResponseStatus(HttpStatus.CREATED)
     @PostMapping("/tasks/assign")
     @Operation(summary = "Manually assign a task to a user — legacy endpoint for role resolution")
     public ResponseEntity<ApiResponse<TaskInstanceResponse>> assignTask(
@@ -435,6 +437,7 @@ public class WorkflowInstanceController {
      *
      * Authorization: Platform Admin or Org Admin role required.
      */
+    @ResponseStatus(HttpStatus.CREATED)
     @PostMapping("/{instanceId}/steps/{stepInstanceId}/manual-assign")
     @Operation(summary = "Manually push an ACTOR task to a user on an UNASSIGNED or IN_PROGRESS step — admin only")
     public ResponseEntity<ApiResponse<TaskInstanceResponse>> manualAssign(

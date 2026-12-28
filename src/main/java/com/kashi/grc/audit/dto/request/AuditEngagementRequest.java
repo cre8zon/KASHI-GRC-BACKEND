@@ -1,6 +1,7 @@
 // ── AuditEngagementRequest.java ───────────────────────────────────────────────
 package com.kashi.grc.audit.dto.request;
 
+import com.kashi.grc.audit.domain.AuditEngagement;
 import com.kashi.grc.audit.domain.AuditTemplate;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
@@ -24,5 +25,9 @@ public class AuditEngagementRequest {
     private Long    ownerId;
     private LocalDate plannedStart;
     private LocalDate plannedEnd;
+    /** Audit period — see AuditEngagement.auditKind. All optional; validated together. */
+    private AuditEngagement.AuditKind auditKind;
+    private LocalDate periodStart;
+    private LocalDate periodEnd;
     private Long    workflowId;   // null = auto-discover by convention
 }

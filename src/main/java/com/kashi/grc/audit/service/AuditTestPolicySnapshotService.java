@@ -214,6 +214,7 @@ public class AuditTestPolicySnapshotService {
                     test.getAutomationType() != null ? test.getAutomationType().name() : "MANUAL",
                     test.getAutomationKey(),
                     test.getFrequency() != null ? test.getFrequency().name() : "ANNUAL",
+                    test.getStepsJson(),   // Round 4: test attributes, frozen for this engagement
                     testSnapshotNow,
                     AuditTestInstance.TestResult.NOT_RUN.name(),
                     false, // run_by_system — nullable=false, no DB default, see comment above
@@ -226,9 +227,9 @@ public class AuditTestPolicySnapshotService {
                         "test_name_snapshot, test_ref_snapshot, description_snapshot, " +
                         "test_procedure_snapshot, evidence_guidance_snapshot, framework_ref_snapshot, " +
                         "control_tag_snapshot, matched_tags_snapshot, automation_type_snapshot, " +
-                        "automation_key_snapshot, frequency_snapshot, snapshotted_at, test_result, " +
+                        "automation_key_snapshot, frequency_snapshot, steps_snapshot, snapshotted_at, test_result, " +
                         "run_by_system, created_at, updated_at) " +
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 testRows);
         for (int i = 0; i < testIdsInOrder.size(); i++) {
             testIdToInstanceId.put(testIdsInOrder.get(i), generatedTestInstanceIds.get(i));
@@ -405,15 +406,31 @@ public class AuditTestPolicySnapshotService {
         }
 
         List<AuditTestInstance> requiredTests = testInstanceRepository.findAllById(requiredTestIds);
+        return deriveFrom(requiredTests.stream().map(AuditTestInstance::getTestResult).toList());
+    }
 
-        boolean anyFail    = requiredTests.stream().anyMatch(t -> t.getTestResult() == AuditTestInstance.TestResult.FAIL);
-        boolean anyNotRun  = requiredTests.stream().anyMatch(t -> t.getTestResult() == AuditTestInstance.TestResult.NOT_RUN);
-        boolean allPass    = requiredTests.stream().allMatch(t -> t.getTestResult() == AuditTestInstance.TestResult.PASS);
-
-        if (anyFail)           return AuditControlInstance.TestResult.INEFFECTIVE;
-        if (allPass)           return AuditControlInstance.TestResult.EFFECTIVE;
-        if (anyNotRun)         return AuditControlInstance.TestResult.NOT_TESTED;
-        return                        AuditControlInstance.TestResult.PARTIALLY_EFFECTIVE;
+    /**
+     * The rule itself, on the required tests' results.
+     *
+     * EXCEPTION means the test does not apply in this engagement (out of scope,
+     * not-applicable system). It is left OUT: it used to fall through to
+     * PARTIALLY_EFFECTIVE, so one out-of-scope test downgraded a control whose
+     * other tests all passed. If every required test is an exception there is
+     * nothing to derive from, and the control is left for the auditor (null).
+     *
+     *   any FAIL               -> INEFFECTIVE
+     *   all remaining PASS     -> EFFECTIVE
+     *   otherwise (NOT_RUN)    -> NOT_TESTED
+     */
+    public static AuditControlInstance.TestResult deriveFrom(List<AuditTestInstance.TestResult> results) {
+        List<AuditTestInstance.TestResult> counted = results.stream()
+                .map(r -> r == null ? AuditTestInstance.TestResult.NOT_RUN : r)
+                .filter(r -> r != AuditTestInstance.TestResult.EXCEPTION)
+                .toList();
+        if (counted.isEmpty()) return null;
+        if (counted.contains(AuditTestInstance.TestResult.FAIL)) return AuditControlInstance.TestResult.INEFFECTIVE;
+        if (counted.stream().allMatch(r -> r == AuditTestInstance.TestResult.PASS)) return AuditControlInstance.TestResult.EFFECTIVE;
+        return AuditControlInstance.TestResult.NOT_TESTED;
     }
 
     /**
@@ -438,6 +455,14 @@ public class AuditTestPolicySnapshotService {
         for (Long controlInstanceId : controlInstanceIds) {
             controlInstanceRepository.findById(controlInstanceId).ifPresent(control -> {
                 AuditControlInstance.TestResult derived = deriveControlResult(controlInstanceId);
+                // The auditor concluded this control by hand, differently from the
+                // tests. A later test change must not silently replace that
+                // judgement: it is logged and the control keeps its result.
+                if (derived != null && control.isResultSetManually() && derived != control.getTestResult()) {
+                    log.warn("[AUDIT-DERIVE] Control {} kept its manual result {} (tests now give {})",
+                            controlInstanceId, control.getTestResult(), derived);
+                    return;
+                }
                 if (derived != null) {
                     control.setTestResult(derived);
                     controlInstanceRepository.save(control);
@@ -603,7 +628,7 @@ public class AuditTestPolicySnapshotService {
      * finding is still saved, the run still completes, and the failure is a log
      * line rather than a lost result.
      */
-    @org.springframework.transaction.annotation.Transactional(
+    @Transactional(
             propagation = org.springframework.transaction.annotation.Propagation.REQUIRES_NEW)
     public void autoEscalateToIssue(AuditFinding finding, Long tenantId) {
         // An issue with no owner and no creator cannot be worked and cannot be

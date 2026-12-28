@@ -121,6 +121,7 @@ public class DocumentController {
     // STEP 1 of upload: Request presigned PUT URL
     // ══════════════════════════════════════════════════════════════════════
 
+    @ResponseStatus(HttpStatus.CREATED)
     @PostMapping("/v1/documents/request-upload")
     @Transactional
     @Operation(summary = "Step 1: Get a presigned S3 PUT URL for direct client-to-S3 upload")
@@ -252,6 +253,7 @@ public class DocumentController {
     // IMAGE UPLOAD (server-side WebP conversion)
     // ══════════════════════════════════════════════════════════════════════
 
+    @ResponseStatus(HttpStatus.CREATED)
     @PostMapping("/v1/documents/upload-image")
     @Transactional
     @Operation(summary = "Upload an image — converted to WebP server-side (quality 85, max 4096px)")
@@ -314,6 +316,7 @@ public class DocumentController {
     // LINK DOCUMENT TO ENTITY (polymorphic)
     // ══════════════════════════════════════════════════════════════════════
 
+    @ResponseStatus(HttpStatus.CREATED)
     @PostMapping("/v1/documents/{documentId}/link")
     @Transactional
     @Operation(summary = "Link a document to any entity (VENDOR, ASSESSMENT, QUESTION_RESPONSE, etc.)")
@@ -362,7 +365,7 @@ public class DocumentController {
                 .filter(el -> !(el.getTargetEntityType().equals(link.getEntityType())
                         && el.getTargetEntityId().equals(link.getEntityId())))
                 .map(el -> {
-                    Map<String, Object> m = new java.util.LinkedHashMap<>();
+                    Map<String, Object> m = new LinkedHashMap<>();
                     m.put("linkId",     el.getId());
                     m.put("entityType", el.getTargetEntityType());
                     m.put("entityId",   el.getTargetEntityId());
@@ -372,7 +375,7 @@ public class DocumentController {
                 })
                 .toList();
 
-        Map<String, Object> out = new java.util.LinkedHashMap<>();
+        Map<String, Object> out = new LinkedHashMap<>();
         out.put("linkId",          linkId);
         out.put("evidenceRecordId", recordOpt.map(r -> r.getId()).orElse(null));
         out.put("otherUsages",     elsewhere.size());
@@ -441,11 +444,11 @@ public class DocumentController {
         targetAccess.requireCanAttach(link.getEntityType(), link.getEntityId(), callerId);
         if (everywhere) {
             toRemove.stream()
-                    .map(el -> new java.util.AbstractMap.SimpleEntry<String, Long>(el.getTargetEntityType(), el.getTargetEntityId()))
+                    .map(el -> new AbstractMap.SimpleEntry<String, Long>(el.getTargetEntityType(), el.getTargetEntityId()))
                     .distinct()
                     .forEach(t -> targetAccess.requireCanAttach(t.getKey(), t.getValue(), callerId));
             documentLinkRepository.findByDocumentId(link.getDocumentId()).stream()
-                    .map(dl -> new java.util.AbstractMap.SimpleEntry<String, Long>(dl.getEntityType(), dl.getEntityId()))
+                    .map(dl -> new AbstractMap.SimpleEntry<String, Long>(dl.getEntityType(), dl.getEntityId()))
                     .distinct()
                     .forEach(t -> targetAccess.requireCanAttach(t.getKey(), t.getValue(), callerId));
         }
@@ -479,7 +482,7 @@ public class DocumentController {
         log.info("[DOCUMENT] Link removed | linkId={} scope={} evidenceLinksRemoved={} tenantId={}",
                 linkId, scope.toUpperCase(), toRemove.size(), tenantId);
 
-        Map<String, Object> out = new java.util.LinkedHashMap<>();
+        Map<String, Object> out = new LinkedHashMap<>();
         out.put("linkId", linkId);
         out.put("removed", true);
         out.put("scope", scope.toUpperCase());
@@ -493,9 +496,9 @@ public class DocumentController {
      * string (see EvidenceRegistrationService), so that is the only join back
      * from a document to its evidence record.
      */
-    private java.util.Optional<com.kashi.grc.evidence.domain.EvidenceRecord>
+    private Optional<com.kashi.grc.evidence.domain.EvidenceRecord>
     findEvidenceRecordFor(Long documentId, Long tenantId) {
-        if (documentId == null) return java.util.Optional.empty();
+        if (documentId == null) return Optional.empty();
         return evidenceRecordRepository.findByTenantIdAndFileUrl(tenantId, String.valueOf(documentId));
     }
 
@@ -533,12 +536,12 @@ public class DocumentController {
                   .collect(java.util.stream.Collectors.toMap(Document::getId, d -> d));
 
         // Who uploaded each file — one lookup for the whole list.
-        java.util.Set<Long> uploaderIds = documentsById.values().stream()
+        Set<Long> uploaderIds = documentsById.values().stream()
                 .map(Document::getUploadedBy).filter(Objects::nonNull)
                 .collect(java.util.stream.Collectors.toSet());
         // Reviewers too — same single lookup.
         links.stream().map(DocumentLink::getReviewedBy).filter(Objects::nonNull).forEach(uploaderIds::add);
-        Map<Long, String> uploaderNames = new java.util.HashMap<>();
+        Map<Long, String> uploaderNames = new HashMap<>();
         if (!uploaderIds.isEmpty()) {
             userRepository.findAllById(uploaderIds).forEach(u -> uploaderNames.put(u.getId(),
                     u.getFullName() != null && !u.getFullName().isBlank() ? u.getFullName().trim() : u.getEmail()));
@@ -604,6 +607,7 @@ public class DocumentController {
     // VERSIONING — upload new version of an existing document
     // ══════════════════════════════════════════════════════════════════════
 
+    @ResponseStatus(HttpStatus.CREATED)
     @PostMapping("/v1/documents/{documentId}/new-version")
     @Transactional
     @Operation(summary = "Start a new version of a document — marks current as SUPERSEDED, returns presigned URL for v-next")

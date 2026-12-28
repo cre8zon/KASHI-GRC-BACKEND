@@ -156,6 +156,7 @@ public class ModuleBlueprintController {
     // CREATE
     // ══════════════════════════════════════════════════════════════
 
+    @ResponseStatus(HttpStatus.CREATED)
     @PostMapping
     @Operation(summary = "Create a module blueprint — starts as inactive (draft)")
     public ResponseEntity<ApiResponse<Map<String, Object>>> create(

@@ -44,7 +44,7 @@ public class AuditPolicyController {
     private final org.springframework.beans.factory.ObjectProvider<com.kashi.grc.common.kafka.KafkaEventPublisher> kafkaPublisher;
     private final AuditPolicyControlMappingRepository         policyControlMappingRepository;
     private final com.kashi.grc.ucf.repository.CommonControlMappingRepository commonControlMappingRepository;
-    private final com.kashi.grc.audit.repository.AuditControlRepository controlRepository;
+    private final AuditControlRepository controlRepository;
     private final AuditPolicyInstanceRepository               policyInstanceRepository;
     private final AuditPolicyInstanceControlMappingRepository policyInstanceControlMappingRepository;
     private final com.kashi.grc.workflow.repository.WorkflowInstanceRepository workflowInstanceRepository;
@@ -57,6 +57,15 @@ public class AuditPolicyController {
     private final com.kashi.grc.audit.service.AuditObligationService  obligationService;
     private final com.kashi.grc.audit.service.AuditFieldworkService   fieldworkService;
     private final com.kashi.grc.common.security.PermissionGate        permissionGate;
+
+    /**
+     * Background runner for customise-all when Kafka is off. Field-injected
+     * (not final) so the @RequiredArgsConstructor constructor is unchanged and
+     * the qualifier is honoured — there is more than one Executor bean.
+     */
+    @org.springframework.beans.factory.annotation.Autowired
+    @org.springframework.beans.factory.annotation.Qualifier("taskExecutor")
+    private java.util.concurrent.Executor bulkAdoptExecutor;
 
     // ── Library — Policies CRUD ───────────────────────────────────────────────
 
@@ -91,7 +100,7 @@ public class AuditPolicyController {
         // caller (and, on a local cache, permanently).
         boolean sysUser = utilityService.isSystemUser();
         List<Map<String, Object>> out = cached.stream().map(m -> {
-            Map<String, Object> copy = new java.util.LinkedHashMap<>(m);
+            Map<String, Object> copy = new LinkedHashMap<>(m);
             copy.put("editable", !"GLOBAL".equals(m.get("origin")) || sysUser);
             return copy;
         }).collect(Collectors.toList());
@@ -116,7 +125,7 @@ public class AuditPolicyController {
         List<AuditPolicyControlMapping> mappings = policyControlMappingRepository.findByPolicyId(id).stream()
                 .filter(m -> sysUser
                         || m.getTenantId() == null
-                        || java.util.Objects.equals(m.getTenantId(), callerTid))
+                        || Objects.equals(m.getTenantId(), callerTid))
                 .toList();
         result.put("linkedControlCount", mappings.size());
         result.put("linkedControlMappings", mappings.stream().map(m -> {
@@ -131,11 +140,21 @@ public class AuditPolicyController {
         return ResponseEntity.ok(ApiResponse.success(result));
     }
 
+    @ResponseStatus(HttpStatus.CREATED)
     @PostMapping("/v1/audit/library/policies")
     @Operation(summary = "Create a new policy (starts as DRAFT)")
     public ResponseEntity<ApiResponse<Map<String, Object>>> createPolicy(
             @RequestBody AuditPolicyRequest req) {
         Long userId   = utilityService.getLoggedInDataContext().getId();
+
+        // A missing title ended in Map.of("title", null), a bad contentType in
+        // valueOf and a bad date in LocalDate.parse — all 500s (test report
+        // F-02); now 422.
+        if (req.getTitle() == null || req.getTitle().isBlank())
+            throw com.kashi.grc.common.util.RequestBodies.missing("title");
+        AuditPolicy.ContentType contentType = com.kashi.grc.common.util.RequestBodies.enumOr(
+                req.getContentType(), AuditPolicy.ContentType.class, "contentType", AuditPolicy.ContentType.RICH_TEXT);
+        LocalDate nextReviewDate = parseDate(req.getNextReviewDate(), "nextReviewDate");
 
         // ── Scope: DERIVED from the side, not asked ──────────────────────────
         //
@@ -184,9 +203,7 @@ public class AuditPolicyController {
                 .policyRef(resolvedRef)
                 .description(req.getDescription())
                 .version(1)
-                .contentType(req.getContentType() != null
-                        ? AuditPolicy.ContentType.valueOf(req.getContentType())
-                        : AuditPolicy.ContentType.RICH_TEXT)
+                .contentType(contentType)
                 .contentBody(req.getContentBody())
                 .externalUrl(req.getExternalUrl())
                 .evidenceRecordId(req.getEvidenceRecordId())
@@ -195,8 +212,7 @@ public class AuditPolicyController {
                 .ownerTeam(req.getOwnerTeam())
                 .reviewFrequencyMonths(req.getReviewFrequencyMonths() != null
                         ? req.getReviewFrequencyMonths() : 12)
-                .nextReviewDate(req.getNextReviewDate() != null
-                        ? LocalDate.parse(req.getNextReviewDate()) : null)
+                .nextReviewDate(nextReviewDate)
                 .controlTags(req.getControlTags())
                 .frameworkRefs(req.getFrameworkRefs())
                 .createdBy(userId)
@@ -212,6 +228,17 @@ public class AuditPolicyController {
 
         return ResponseEntity.status(HttpStatus.CREATED)
                 .body(ApiResponse.success(Map.of("id", policy.getId(), "title", policy.getTitle())));
+    }
+
+    /** yyyy-MM-dd (a full timestamp is cut to its date); 422 when it is not a date. */
+    private static LocalDate parseDate(String value, String key) {
+        if (value == null || value.isBlank()) return null;
+        try {
+            return LocalDate.parse(value.trim().length() > 10 ? value.trim().substring(0, 10) : value.trim());
+        } catch (java.time.format.DateTimeParseException e) {
+            throw new BusinessException("FIELD_INVALID", "'" + key + "' must be a date (yyyy-MM-dd).",
+                    HttpStatus.UNPROCESSABLE_ENTITY);
+        }
     }
 
     @PutMapping("/v1/audit/library/policies/{id}")
@@ -270,7 +297,7 @@ public class AuditPolicyController {
         // they authored, and there is no second party in that model. The exemption
         // is deliberate and narrow — it does NOT apply to a tenant policy.
         if (!utilityService.isSystemUser()
-                && java.util.Objects.equals(policy.getCreatedBy(), userId)) {
+                && Objects.equals(policy.getCreatedBy(), userId)) {
             throw new BusinessException("POLICY_SOD_VIOLATION",
                     "You drafted this policy, so you cannot approve it. "
                             + "Ask a second approver to review and approve.",
@@ -401,7 +428,7 @@ public class AuditPolicyController {
         if (policy.getStatus() != AuditPolicy.PolicyStatus.DRAFT) {
             throw new BusinessException("INVALID_STATUS",
                     "Only DRAFT policies can be sent for review",
-                    org.springframework.http.HttpStatus.UNPROCESSABLE_ENTITY);
+                    HttpStatus.UNPROCESSABLE_ENTITY);
         }
 
         policy.setStatus(AuditPolicy.PolicyStatus.UNDER_REVIEW);
@@ -597,7 +624,7 @@ public class AuditPolicyController {
                             + " already adopted this policy. Deprecate it instead —"
                             + " unpublishing would orphan their copies.",
                     HttpStatus.CONFLICT,
-                    java.util.Map.of("adoptedCopies", adopted));
+                    Map.of("adoptedCopies", adopted));
         }
 
         policy.setStatus(AuditPolicy.PolicyStatus.DRAFT);
@@ -629,6 +656,7 @@ public class AuditPolicyController {
         return ResponseEntity.ok(ApiResponse.success(Map.of("id", id, "status", "DEPRECATED")));
     }
 
+    @ResponseStatus(HttpStatus.CREATED)
     @PostMapping("/v1/audit/library/policies/{id}/new-version")
     @Operation(summary = "Create a new draft version of an APPROVED policy — copies all content, increments version, links previousVersionId")
     public ResponseEntity<ApiResponse<Map<String, Object>>> newVersion(@PathVariable Long id) {
@@ -651,7 +679,7 @@ public class AuditPolicyController {
         if (source.getStatus() != AuditPolicy.PolicyStatus.APPROVED) {
             throw new BusinessException("INVALID_STATUS",
                     "Only APPROVED policies can be versioned. Use Save Draft for DRAFT policies.",
-                    org.springframework.http.HttpStatus.UNPROCESSABLE_ENTITY);
+                    HttpStatus.UNPROCESSABLE_ENTITY);
         }
 
         AuditPolicy newVersion = AuditPolicy.builder()
@@ -682,7 +710,7 @@ public class AuditPolicyController {
         // refusal, a validation failure) does not clear a cache it never changed.
         libraryCache.evictLibraryLists();
 
-        return ResponseEntity.status(org.springframework.http.HttpStatus.CREATED)
+        return ResponseEntity.status(HttpStatus.CREATED)
                 .body(ApiResponse.success(Map.of(
                         "id",      newVersion.getId(),
                         "version", newVersion.getVersion(),
@@ -723,7 +751,7 @@ public class AuditPolicyController {
             // which half went through. Previously existsById was the only test, so
             // a list of ids deleted other tenants' policies and the global library.
             AuditPolicy pol = found.get();
-            if (!isSystem && !java.util.Objects.equals(pol.getTenantId(), callerTenant)) {
+            if (!isSystem && !Objects.equals(pol.getTenantId(), callerTenant)) {
                 skipped++;
                 continue;
             }
@@ -787,7 +815,7 @@ public class AuditPolicyController {
                             + " already include this policy. Deprecate it instead — deleting"
                             + " it would leave those instances pointing at nothing.",
                     HttpStatus.CONFLICT,
-                    java.util.Map.of("engagementInstances", instances));
+                    Map.of("engagementInstances", instances));
         }
         if (instances > 0) {
             log.warn("[AUDIT-POLICY] Platform admin deleting policy {} with {} engagement instances",
@@ -829,10 +857,10 @@ public class AuditPolicyController {
 
         // A platform row whose policy this tenant has excluded must not be listed
         // as active — the exclusion row stands in for it.
-        java.util.Set<Long> excludedIds = raw.stream()
+        Set<Long> excludedIds = raw.stream()
                 .filter(m -> m.getMappingType() == AuditPolicyControlMapping.MappingType.EXCLUDED)
                 .map(AuditPolicyControlMapping::getPolicyId)
-                .collect(java.util.stream.Collectors.toSet());
+                .collect(Collectors.toSet());
 
         List<AuditPolicyControlMapping> mappings = raw.stream()
                 .filter(m -> m.getMappingType() == AuditPolicyControlMapping.MappingType.EXCLUDED
@@ -1106,7 +1134,7 @@ public class AuditPolicyController {
         }
 
         policyControlMappingRepository.findByControlIdAndTenantId(controlId, ctx.getTenantId()).stream()
-                .filter(m -> java.util.Objects.equals(m.getPolicyId(), policyId)
+                .filter(m -> Objects.equals(m.getPolicyId(), policyId)
                         && m.getMappingType() == AuditPolicyControlMapping.MappingType.EXCLUDED)
                 .forEach(policyControlMappingRepository::delete);
 
@@ -1144,7 +1172,7 @@ public class AuditPolicyController {
             // Idempotent: excluding twice is the same as excluding once.
             boolean already = policyControlMappingRepository
                     .findByControlIdAndTenantId(controlId, ctx.getTenantId()).stream()
-                    .anyMatch(m -> java.util.Objects.equals(m.getPolicyId(), policyId)
+                    .anyMatch(m -> Objects.equals(m.getPolicyId(), policyId)
                             && m.getMappingType() == AuditPolicyControlMapping.MappingType.EXCLUDED);
 
             if (!already) {
@@ -1199,14 +1227,14 @@ public class AuditPolicyController {
         // guessing an id, with a path prefix that looked scoped but was not.
         Long caller = utilityService.getLoggedInDataContext().getTenantId();
         if (!utilityService.isSystemUser()
-                && !java.util.Objects.equals(instance.getTenantId(), caller)) {
+                && !Objects.equals(instance.getTenantId(), caller)) {
             log.warn("[AUDIT-POLICY] Refused cross-tenant policy-instance read | id={} caller={}",
                     policyInstanceId, caller);
             throw new BusinessException("POLICY_ACCESS_DENIED",
                     "You can only view policy instances belonging to your organisation",
                     HttpStatus.FORBIDDEN);
         }
-        if (!java.util.Objects.equals(instance.getEngagementId(), engagementId)) {
+        if (!Objects.equals(instance.getEngagementId(), engagementId)) {
             throw new ResourceNotFoundException("AuditPolicyInstance", policyInstanceId);
         }
 
@@ -1227,9 +1255,9 @@ public class AuditPolicyController {
         // auditee (or anyone lacking the permission) must not be able to review.
         var reviewer = utilityService.getLoggedInUserWithRolesAndPermissions();
         var access   = workflowAccessService.resolveForModule(reviewer, "AUDIT_ENGAGEMENT", engagementId);
-        java.util.List<String> perms = access != null ? access.getPermissions() : java.util.List.of();
+        List<String> perms = access != null ? access.getPermissions() : List.of();
         if (!perms.contains("audit:policy:review")) {
-            return ResponseEntity.status(org.springframework.http.HttpStatus.FORBIDDEN)
+            return ResponseEntity.status(HttpStatus.FORBIDDEN)
                     .body(ApiResponse.error("FORBIDDEN",
                             "You do not have permission to review this policy."));
         }
@@ -1241,7 +1269,7 @@ public class AuditPolicyController {
         // about WHICH policy. Loaded by id alone, the engagement in the path was
         // never compared, so any reviewer could conclude any policy in any
         // tenant. Same guard as PUT /v1/audit/policy-instances/{id}/review.
-        if (!java.util.Objects.equals(instance.getEngagementId(), engagementId)) {
+        if (!Objects.equals(instance.getEngagementId(), engagementId)) {
             throw new ResourceNotFoundException("AuditPolicyInstance", policyInstanceId);
         }
         controlAccessGuard.requireCanReviewPolicy(instance, userId);
@@ -1251,7 +1279,7 @@ public class AuditPolicyController {
         // policy-gap finding, so the same review raised one from the control's
         // Fieldwork tab and none from the policy's own screen. Notes are written
         // only when sent ('' clears them).
-        java.util.Map<String, String> fields = new java.util.HashMap<>();
+        Map<String, String> fields = new HashMap<>();
         fields.put("reviewResult", req.getReviewResult());
         if (req.getAuditorNotes() != null) fields.put("auditorNotes", req.getAuditorNotes());
         fieldworkService.reviewPolicy(instance, fields, userId,
@@ -1377,6 +1405,24 @@ public class AuditPolicyController {
     }
 
     /**
+     * Adopting platform policies into the organisation's register (test report
+     * F-03: vendor, auditee and auditor all got 200 on customise-all).
+     *
+     * AUDIT_CREATE is what the organisation's Policies page is gated on; the
+     * CUSTOMISE actions are organisation-side only, so an auditor or auditee
+     * role that happens to hold AUDIT_CREATE still cannot rewrite the register.
+     * Side comes from Role.side (structural), not from a role name.
+     */
+    private void requirePolicyAdoption() {
+        if (permissionGate.isPlatform()) return;
+        permissionGate.require("AUDIT_CREATE");
+        if (!permissionGate.has("SIDE_ORGANIZATION")) {
+            throw new BusinessException("PERMISSION_DENIED",
+                    "You do not have permission to perform this action.", HttpStatus.FORBIDDEN);
+        }
+    }
+
+    /**
      * Adopt every platform policy this organisation has not already adopted.
      *
      * ASYNC. ~39 policies, each writing a copy, its mappings and an exclusion,
@@ -1407,6 +1453,7 @@ public class AuditPolicyController {
             // "adopt all" ran with approve=false however the dialog was answered.
             @RequestBody(required = false) Map<String, Object> body) {
 
+        requirePolicyAdoption();
         boolean approve   = body != null && Boolean.TRUE.equals(body.get("approve"));
         String  ownerTeam = body == null ? null : (String) body.get("ownerTeam");
 
@@ -1453,8 +1500,34 @@ public class AuditPolicyController {
                             + "background — refresh the list in a moment.")));
         }
 
-        // Kafka off — run inline. Same service, so the per-policy transaction
-        // isolation is identical; only the thread differs.
+        // Kafka off — run on the async pool, not the request thread. Inline,
+        // adopting the whole platform library held the request past the 25 s
+        // client timeout (test report F-09) while the work carried on anyway.
+        // adoptAll takes everything it needs as arguments and reads no
+        // security context, so it is safe off the request thread. Same 202
+        // shape as the Kafka branch above, which the UI already handles.
+        final Long fOwnerId = ownerId;
+        final Long actorId  = ctx.getId();
+        try {
+            bulkAdoptExecutor.execute(() -> {
+                try {
+                    var r = bulkAdoptService.adoptAll(tenantId, actorId, approve, ownerTeam, fOwnerId);
+                    log.info("[AUDIT-POLICY] Bulk adopt finished | tenantId={} created={} skipped={} failed={}",
+                            tenantId, r.created(), r.skipped(), r.failed());
+                } catch (Exception e) {
+                    log.error("[AUDIT-POLICY] Bulk adopt failed | tenantId={}", tenantId, e);
+                }
+            });
+            log.info("[AUDIT-POLICY] Bulk adopt started in background | tenantId={} approve={}", tenantId, approve);
+            return ResponseEntity.accepted().body(ApiResponse.success(responseMap(
+                    "queued", true,
+                    "message", "Adopting the platform policy library. This runs in the "
+                            + "background — refresh the list in a moment.")));
+        } catch (java.util.concurrent.RejectedExecutionException busy) {
+            // Pool and queue full — fall back to the old inline behaviour
+            // rather than refusing the request.
+            log.warn("[AUDIT-POLICY] Async pool full, adopting inline | tenantId={}", tenantId);
+        }
         var result = bulkAdoptService.adoptAll(tenantId, ctx.getId(), approve, ownerTeam, ownerId);
         return ResponseEntity.ok(ApiResponse.success(responseMap(
                 "queued",   false,
@@ -1464,10 +1537,12 @@ public class AuditPolicyController {
                 "problems", result.problems())));
     }
 
+    @ResponseStatus(HttpStatus.CREATED)
     @PostMapping("/v1/audit/library/policies/{id}/customise")
     @Operation(summary = "Copy a global policy into the caller's organisation as an editable draft")
     @Transactional
     public ResponseEntity<ApiResponse<Map<String, Object>>> customisePolicy(@PathVariable Long id) {
+        requirePolicyAdoption();
         var ctx = utilityService.getLoggedInDataContext();
         Long userId   = ctx.getId();
         Long tenantId = ctx.getTenantId();
@@ -1563,7 +1638,7 @@ public class AuditPolicyController {
             // key now permits the row, but a duplicate would still throw.
             boolean alreadyExcluded = policyControlMappingRepository
                     .findByControlIdAndTenantId(m.getControlId(), tenantId).stream()
-                    .anyMatch(x -> java.util.Objects.equals(x.getPolicyId(), source.getId())
+                    .anyMatch(x -> Objects.equals(x.getPolicyId(), source.getId())
                             && x.getMappingType() == AuditPolicyControlMapping.MappingType.EXCLUDED);
             if (alreadyExcluded) continue;
 
@@ -1652,7 +1727,7 @@ public class AuditPolicyController {
     private void requireOwnedPolicy(AuditPolicy policy) {
         if (utilityService.isSystemUser()) return;
         Long callerTenant = utilityService.getLoggedInDataContext().getTenantId();
-        if (java.util.Objects.equals(policy.getTenantId(), callerTenant)) return;
+        if (Objects.equals(policy.getTenantId(), callerTenant)) return;
 
         // Global policies (tenantId null) are readable by everyone but writable
         // only by Platform Admin — a client that wants its own version uses
@@ -1671,7 +1746,7 @@ public class AuditPolicyController {
         if (utilityService.isSystemUser()) return;
         if (policy.getTenantId() == null) return;                 // global library, readable by all
         Long callerTenant = utilityService.getLoggedInDataContext().getTenantId();
-        if (java.util.Objects.equals(policy.getTenantId(), callerTenant)) return;
+        if (Objects.equals(policy.getTenantId(), callerTenant)) return;
 
         log.warn("[AUDIT-POLICY] Refused cross-tenant read | policyId={} caller={}",
                 policy.getId(), callerTenant);
@@ -1684,8 +1759,8 @@ public class AuditPolicyController {
      * Kept as an overload rather than replacing the entity version, because the
      * detail endpoint still needs the full entity (it returns contentBody).
      */
-    private Map<String, Object> toPolicySummaryMap(com.kashi.grc.audit.repository.AuditPolicySummary p) {
-        Map<String, Object> m = new java.util.HashMap<>();
+    private Map<String, Object> toPolicySummaryMap(AuditPolicySummary p) {
+        Map<String, Object> m = new HashMap<>();
         m.put("id",                    p.id());
         m.put("title",                 p.title());
         m.put("policyRef",             p.policyRef());

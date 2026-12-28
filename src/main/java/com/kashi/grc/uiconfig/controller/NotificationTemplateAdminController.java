@@ -99,6 +99,7 @@ public class NotificationTemplateAdminController {
     // CREATE
     // ══════════════════════════════════════════════════════════════
 
+    @ResponseStatus(HttpStatus.CREATED)
     @PostMapping
     @Operation(summary = "Create a notification template — matched by eventKey at send time")
     public ResponseEntity<ApiResponse<Map<String, Object>>> create(

@@ -61,6 +61,7 @@ public class EngagementIntegrationSnapshotService {
     private final IntegrationConfigRepository              configRepo;           // which integrations are actually connected
     private final AuditTestInstanceRepository              testInstanceRepo;
     private final AuditTestPolicySnapshotService           snapshotService;
+    private final com.kashi.grc.audit.service.AuditMonitoringService monitoringService;
 
     /**
      * Explicit constructor — @Lazy on snapshotService breaks the cycle:
@@ -77,13 +78,15 @@ public class EngagementIntegrationSnapshotService {
             TenantIntegrationCheckRepository tenantCheckRepo,
             IntegrationConfigRepository configRepo,
             AuditTestInstanceRepository testInstanceRepo,
-            @Lazy AuditTestPolicySnapshotService snapshotService) {
+            @Lazy AuditTestPolicySnapshotService snapshotService,
+            @Lazy com.kashi.grc.audit.service.AuditMonitoringService monitoringService) {
         this.snapshotRepo    = snapshotRepo;
         this.checkConfigRepo = checkConfigRepo;
         this.tenantCheckRepo = tenantCheckRepo;
         this.configRepo      = configRepo;
         this.testInstanceRepo = testInstanceRepo;
         this.snapshotService  = snapshotService;
+        this.monitoringService = monitoringService;
     }
 
     // ── 1. SNAPSHOT CREATION ──────────────────────────────────────────────────
@@ -228,6 +231,13 @@ public class EngagementIntegrationSnapshotService {
             // Push result directly to the linked AuditTestInstance
             pushResultToTestInstance(snapshot, isPass, resultSummary, now);
 
+            // Round 5: a failure on a control already concluded effective is drift.
+            try {
+                monitoringService.onAutomatedResult(snapshot.getTestInstanceId(), isPass, resultSummary);
+            } catch (Exception ex) {
+                log.warn("[EIS] Drift check failed | testInstanceId={}: {}", snapshot.getTestInstanceId(), ex.getMessage());
+            }
+
             log.info("[EIS] Result recorded | checkKey={} engagementId={} testInstanceId={} result={} runCount={}",
                     checkKey, snapshot.getEngagementId(), snapshot.getTestInstanceId(),
                     result, snapshot.getRunCount());
@@ -285,7 +295,7 @@ public class EngagementIntegrationSnapshotService {
         //    (e.g. "MFA_ADMIN") and resolve it to whichever provider THIS tenant
         //    actually connected. This is what lets the SAME audit test work for a
         //    Microsoft org, an Okta org, or a Zoho org with NO per-tenant change.
-        java.util.List<com.kashi.grc.integration.domain.TenantIntegrationCheck> byCapability =
+        List<com.kashi.grc.integration.domain.TenantIntegrationCheck> byCapability =
                 tenantCheckRepo.findByTenantIdAndCapabilityAndIsActiveTrue(tenantId, keyOrCapability);
         if (!byCapability.isEmpty()) {
             // The binding chosen here is FROZEN into the snapshot for the life of

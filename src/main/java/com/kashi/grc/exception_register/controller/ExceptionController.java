@@ -227,11 +227,12 @@ public class ExceptionController {
     public ResponseEntity<ApiResponse<ExceptionLink>> link(
             @PathVariable Long id, @RequestBody Map<String, Object> body) {
         Long tenantId = utilityService.getLoggedInDataContext().getTenantId();
+        // Missing entityType / entityId was a 500 (test report F-02); now 422.
         return ResponseEntity.ok(ApiResponse.success(exceptionService.link(
                 id,
-                String.valueOf(body.get("entityType")),
-                Long.parseLong(String.valueOf(body.get("entityId"))),
-                body.get("entityLabel") == null ? null : String.valueOf(body.get("entityLabel")),
+                com.kashi.grc.common.util.RequestBodies.requireText(body, "entityType"),
+                com.kashi.grc.common.util.RequestBodies.requireLong(body, "entityId"),
+                com.kashi.grc.common.util.RequestBodies.optionalText(body, "entityLabel"),
                 tenantId)));
     }
 }

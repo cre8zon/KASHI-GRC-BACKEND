@@ -122,6 +122,7 @@ public class RbacAdminController {
                 })));
     }
 
+    @ResponseStatus(HttpStatus.CREATED)
     @PostMapping("/permissions")
     @Operation(summary = "Create a permission code (dot notation: risk.approve)")
     public ResponseEntity<ApiResponse<Map<String, Object>>> createPermission(
@@ -319,6 +320,7 @@ public class RbacAdminController {
                 })));
     }
 
+    @ResponseStatus(HttpStatus.CREATED)
     @PostMapping("/user-overrides")
     @Operation(summary = "Create user permission override — grant or deny beyond their role")
     public ResponseEntity<ApiResponse<Map<String, Object>>> createOverride(
@@ -403,6 +405,7 @@ public class RbacAdminController {
                 })));
     }
 
+    @ResponseStatus(HttpStatus.CREATED)
     @PostMapping("/sod-rules")
     @Operation(summary = "Create a SoD rule (ROLE_PAIR or PERMISSION_PAIR)")
     public ResponseEntity<ApiResponse<Map<String, Object>>> createSodRule(

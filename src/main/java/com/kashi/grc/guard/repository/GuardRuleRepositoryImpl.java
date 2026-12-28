@@ -70,4 +70,32 @@ public class GuardRuleRepositoryImpl implements GuardRuleRepositoryCustom {
 
         return em.createQuery(cq).getResultList();
     }
+
+    @Override
+    public List<GuardRule> findVisibleToTenant(Long tenantId) {
+        CriteriaBuilder cb = em.getCriteriaBuilder();
+        CriteriaQuery<GuardRule> cq = cb.createQuery(GuardRule.class);
+        Root<GuardRule> r = cq.from(GuardRule.class);
+        Predicate visible = tenantId == null
+                ? cb.isNull(r.get("tenantId"))
+                : cb.or(cb.isNull(r.get("tenantId")), cb.equal(r.get("tenantId"), tenantId));
+        cq.select(r).where(visible).orderBy(cb.asc(r.get("questionTag")), cb.asc(r.get("id")));
+        return em.createQuery(cq).getResultList();
+    }
+
+    @Override
+    public java.util.Map<String, Long> countQuestionsByTag(java.util.Collection<String> tags) {
+        java.util.Map<String, Long> out = new java.util.HashMap<>();
+        if (tags == null || tags.isEmpty()) return out;
+        CriteriaBuilder cb = em.getCriteriaBuilder();
+        CriteriaQuery<Object[]> cq = cb.createQuery(Object[].class);
+        Root<com.kashi.grc.assessment.domain.AssessmentQuestion> q = cq.from(com.kashi.grc.assessment.domain.AssessmentQuestion.class);
+        cq.multiselect(q.get("questionTag"), cb.count(q))
+          .where(q.get("questionTag").in(tags))
+          .groupBy(q.get("questionTag"));
+        for (Object[] row : em.createQuery(cq).getResultList()) {
+            out.put((String) row[0], (Long) row[1]);
+        }
+        return out;
+    }
 }

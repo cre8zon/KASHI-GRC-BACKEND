@@ -88,6 +88,7 @@ public class ReviewController {
     private final TaskSectionCompletionService         sectionCompletionService;
     private final UserRepository                       userRepository;
     private final com.kashi.grc.usermanagement.service.user.UserDisplayNameService userDisplayNameService;
+    private final com.kashi.grc.assessment.service.AssessmentSideResolver sideResolver;
     private final NotificationService                  notificationService;
     private final UtilityService                       utilityService;
     private final com.kashi.grc.assessment.service.AssessmentAccessGuard accessGuard;
@@ -325,7 +326,7 @@ public class ReviewController {
                 : optionInstanceRepository.findByQuestionInstanceIdInOrderByOrderNo(allQuestionIds).stream()
                   .collect(java.util.stream.Collectors.groupingBy(AssessmentOptionInstance::getQuestionInstanceId));
 
-        Set<Long> userIdsToResolve = new java.util.HashSet<>();
+        Set<Long> userIdsToResolve = new HashSet<>();
         allQuestions.forEach(qi -> {
             if (qi.getAssignedUserId() != null) userIdsToResolve.add(qi.getAssignedUserId());
             if (qi.getReviewerAssignedUserId() != null) userIdsToResolve.add(qi.getReviewerAssignedUserId());
@@ -385,13 +386,13 @@ public class ReviewController {
                                                     rm.put("answeredByName",            nameMap.get(resp.getSubmittedBy()));
                                                     rm.put("selectedOptionInstanceId",  resp.getSelectedOptionInstanceId());
                                                     // Parse multi-choice IDs stored as JSON array in responseText e.g. "[4257,4259]"
-                                                    List<Long> multiIds = new java.util.ArrayList<>();
+                                                    List<Long> multiIds = new ArrayList<>();
                                                     String rt = resp.getResponseText();
                                                     if (rt != null && rt.startsWith("[")) {
                                                         try {
                                                             Long[] arr = new com.fasterxml.jackson.databind.ObjectMapper()
                                                                     .readValue(rt, Long[].class);
-                                                            multiIds.addAll(java.util.Arrays.asList(arr));
+                                                            multiIds.addAll(Arrays.asList(arr));
                                                         } catch (Exception ignored) {}
                                                     }
                                                     rm.put("selectedOptionInstanceIds", multiIds);
@@ -458,6 +459,15 @@ public class ReviewController {
     public ResponseEntity<ApiResponse<Map<String, Object>>> getReviewSummary(
             @PathVariable Long assessmentId) {
 
+        // The organisation's internal review roll-up — who reviewed what and the
+        // verdicts — is not the vendor's to read. A vendor user reached the
+        // body and crashed with a 500 (test report F-07, ERR-3FE94F); refuse
+        // them cleanly first.
+        if (sideResolver.isVendor()) {
+            throw new BusinessException("ACCESS_DENIED",
+                    "The review summary is visible to the assessing organisation only.", HttpStatus.FORBIDDEN);
+        }
+
         Long tenantId = utilityService.getLoggedInDataContext().getTenantId();
         VendorAssessment assessment = assessmentRepository
                 .findByIdAndTenantId(assessmentId, tenantId)
@@ -513,7 +523,7 @@ public class ReviewController {
                     });
         }
 
-        Set<Long> userIds = new java.util.HashSet<>();
+        Set<Long> userIds = new HashSet<>();
         sections.forEach(si -> {
             if (si.getReviewerAssignedUserId() != null) userIds.add(si.getReviewerAssignedUserId());
             if (si.getReviewerSubmittedBy() != null)    userIds.add(si.getReviewerSubmittedBy());
@@ -1441,7 +1451,7 @@ public class ReviewController {
         // so this always returned 0 and every report was "v1" forever.
         int version = (int) assessmentReportRepository.countByAssessmentId(assessmentId) + 1;
 
-        Map<String, Object> generatedData = new java.util.HashMap<>();
+        Map<String, Object> generatedData = new HashMap<>();
         generatedData.put("reportVersion",          version);
         generatedData.put("compliancePct",          pct);
         generatedData.put("totalEarnedScore",       earned);

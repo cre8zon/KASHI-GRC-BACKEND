@@ -26,6 +26,7 @@ public class EnquiryPublicController {
 
     private final EnquiryService enquiryService;
 
+    @ResponseStatus(HttpStatus.CREATED)
     @PostMapping
     @Operation(summary = "Submit an enquiry from the website (no auth)")
     public ResponseEntity<ApiResponse<Map<String, Object>>> submit(@RequestBody EnquirySubmitRequest body,

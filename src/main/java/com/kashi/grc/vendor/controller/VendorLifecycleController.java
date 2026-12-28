@@ -88,6 +88,7 @@ public class VendorLifecycleController {
         return ResponseEntity.ok(ApiResponse.success(importService.preview(file)));
     }
 
+    @ResponseStatus(HttpStatus.CREATED)
     @PostMapping(value = "/v1/vendors/import", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
     @Operation(summary = "Register vendors from a spreadsheet: risk-scored and tiered, no assessment started, no email sent")
     public ResponseEntity<ApiResponse<Map<String, Object>>> importVendors(@RequestParam("file") MultipartFile file) {
@@ -123,6 +124,7 @@ public class VendorLifecycleController {
         return ResponseEntity.ok(ApiResponse.success(certificateService.list(vendorId)));
     }
 
+    @ResponseStatus(HttpStatus.CREATED)
     @PostMapping("/v1/vendors/{vendorId}/certificates")
     @Operation(summary = "Add a certificate (file uploaded through the document pipeline first)")
     public ResponseEntity<ApiResponse<Map<String, Object>>> addCertificate(

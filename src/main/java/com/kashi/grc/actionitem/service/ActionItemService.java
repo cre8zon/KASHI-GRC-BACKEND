@@ -83,7 +83,7 @@ public class ActionItemService {
                 .priority(blueprint != null && req.getPriority() == null
                         ? blueprint.getDefaultPriority() : (req.getPriority() != null
                                                             ? req.getPriority() : ActionItem.Priority.MEDIUM))
-                .dueAt(req.getDueAt() != null ? LocalDateTime.parse(req.getDueAt()) : null)
+                .dueAt(parseDueAt(req.getDueAt()))
                 .navContext(req.getNavContext())
                 // Blueprint as the default, the caller as the override — the
                 // same precedence resolutionRole and priority use two lines
@@ -118,6 +118,25 @@ public class ActionItemService {
         ActionItemResponse response = toResponse(item, createdBy, List.of());
         pushToUser(item.getAssignedTo(), "ACTION_ITEM_CREATED", response);
         return response;
+    }
+
+    /**
+     * dueAt accepts an ISO date-time or a plain date (end of that day). A value
+     * that is neither was a DateTimeParseException → 500 (test report F-02); now 422.
+     */
+    private static LocalDateTime parseDueAt(String v) {
+        if (v == null || v.isBlank()) return null;
+        String s = v.trim();
+        try {
+            if (s.length() == 10) return java.time.LocalDate.parse(s).atTime(23, 59);
+            if (s.endsWith("Z") || s.matches(".*[+-]\\d{2}:\\d{2}$"))
+                return java.time.OffsetDateTime.parse(s).toLocalDateTime();
+            return LocalDateTime.parse(s);
+        } catch (java.time.format.DateTimeParseException e) {
+            throw new com.kashi.grc.common.exception.BusinessException("FIELD_INVALID",
+                    "'dueAt' must be a date (yyyy-MM-dd) or date-time (yyyy-MM-ddTHH:mm:ss).",
+                    org.springframework.http.HttpStatus.UNPROCESSABLE_ENTITY);
+        }
     }
 
     /**
@@ -361,7 +380,7 @@ public class ActionItemService {
                         .and(ActionItemSpecification.resolvableBy(userId, userRoles))
                         .and(ActionItemSpecification.withStatus(ActionItem.Status.PENDING_REVIEW));
 
-        java.util.Map<Long, ActionItem> combined = new java.util.LinkedHashMap<>();
+        Map<Long, ActionItem> combined = new LinkedHashMap<>();
         actionItemRepository.findAll(assigneeSpec).forEach(a -> combined.put(a.getId(), a));
         actionItemRepository.findAll(reviewerSpec).forEach(a -> combined.putIfAbsent(a.getId(), a));
 
@@ -439,7 +458,7 @@ public class ActionItemService {
         long asAssignee = actionItemRepository.countOpenForUser(userId, tenantId);
         long asReviewer = actionItemRepository.findAll(
                 ActionItemSpecification.forTenant(tenantId)
-                        .and(ActionItemSpecification.resolvableBy(userId, java.util.List.of()))
+                        .and(ActionItemSpecification.resolvableBy(userId, List.of()))
                         .and(ActionItemSpecification.withStatus(ActionItem.Status.PENDING_REVIEW))
         ).size();
         return asAssignee + asReviewer;

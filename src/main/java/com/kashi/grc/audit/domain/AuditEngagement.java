@@ -118,6 +118,32 @@ public class AuditEngagement extends TenantAwareEntity {
     @Column(name = "planned_end")
     private LocalDateTime plannedEnd;
 
+    // ── Audit period (the period UNDER REVIEW — not when the work happens) ────
+    // plannedStart/plannedEnd say when fieldwork runs. These say which period the
+    // controls are tested over: a SOC 2 Type II "1 Jan – 30 Jun", or the as-of
+    // date of a Type I. Evidence links are judged in/out of this period, and a
+    // PERIOD audit needs in-period evidence to conclude a control effective.
+
+    /** POINT_IN_TIME (Type I: as of periodEnd) · PERIOD (Type II / ISO) · ROLLING (continuous, no end). Null = not set (older engagements). */
+    @Enumerated(EnumType.STRING)
+    @Column(name = "audit_kind", length = 20)
+    private AuditKind auditKind;
+
+    @Column(name = "period_start")
+    private java.time.LocalDate periodStart;
+
+    @Column(name = "period_end")
+    private java.time.LocalDate periodEnd;
+
+    public enum AuditKind { POINT_IN_TIME, PERIOD, ROLLING }
+
+    /**
+     * When on, the engagement cannot move to draft report while any concluded
+     * control or test lacks a reviewer's sign-off (Round 4). NULL = off.
+     */
+    @Column(name = "review_signoff_required")
+    private Boolean reviewSignoffRequired;
+
     @Column(name = "actual_start")
     private LocalDateTime actualStart;
 

@@ -32,6 +32,7 @@ public class VendorTierController {
     private final com.kashi.grc.common.security.PermissionGate permissionGate;
     private final com.kashi.grc.vendor.service.VendorWorkflowChooser workflowChooser;
 
+    @ResponseStatus(HttpStatus.CREATED)
     @PostMapping
     @Operation(summary = "Create a vendor tier")
     public ResponseEntity<ApiResponse<VendorTierResponse>> createTier(
@@ -79,6 +80,12 @@ public class VendorTierController {
             @PathVariable Long tierId, @RequestBody VendorTierRequest req) {
         Long tenantId = utilityService.getLoggedInDataContext().getTenantId();
         permissionGate.require("vendor.lifecycle");
+        // An empty body was a silent 200 no-op (test report F-11).
+        if (req.getWorkflowId() == null && req.getTierName() == null && req.getAssessmentFrequencyMonths() == null
+                && req.getRequiresSoc2() == null && req.getRequiresIso27001() == null && req.getDescription() == null)
+            throw new com.kashi.grc.common.exception.BusinessException("NOTHING_TO_UPDATE",
+                    "The request has none of the fields this update accepts.",
+                    HttpStatus.UNPROCESSABLE_ENTITY);
         VendorTier tier = vendorTierRepository.findByIdAndTenantId(tierId, tenantId)
                 .orElseThrow(() -> new ResourceNotFoundException("VendorTier", tierId));
         if (req.getWorkflowId() != null) tier.setWorkflowId(workflowChooser.checkedWorkflowId(req.getWorkflowId(), tenantId));

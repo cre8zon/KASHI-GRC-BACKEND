@@ -26,7 +26,11 @@ public interface EvidenceRecordRepository extends JpaRepository<EvidenceRecord, 
      * in memory — a tenant can have thousands of records and the delete path
      * needs exactly one.
      */
-    java.util.Optional<EvidenceRecord> findByTenantIdAndFileUrl(Long tenantId, String fileUrl);
+    Optional<EvidenceRecord> findByTenantIdAndFileUrl(Long tenantId, String fileUrl);
+
+    /** The versions of one evidence-library request (EvidenceRequest). */
+    List<EvidenceRecord> findByTenantIdAndSourceEntityTypeAndSourceEntityId(
+            Long tenantId, String sourceEntityType, Long sourceEntityId);
 
     List<EvidenceRecord> findByExpiredFalseAndValidUntilBefore(LocalDateTime cutoff);
 

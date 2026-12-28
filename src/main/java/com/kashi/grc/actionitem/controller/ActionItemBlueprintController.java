@@ -39,6 +39,7 @@ public class ActionItemBlueprintController {
 
     @org.springframework.security.access.prepost.PreAuthorize(
             "hasAnyAuthority('platform:kashiguard:manage','system:write')")
+    @ResponseStatus(HttpStatus.CREATED)
     @PostMapping("/v1/action-item-blueprints")
     @Operation(summary = "Create a blueprint")
     public ResponseEntity<ApiResponse<ActionItemBlueprint>> create(
@@ -94,7 +95,7 @@ public class ActionItemBlueprintController {
         if (bp.getTenantId() == null && user.getTenantId() != null) {
             throw new BusinessException("FORBIDDEN",
                     "Global blueprints can only be modified by platform administrators",
-                    org.springframework.http.HttpStatus.FORBIDDEN);
+                    HttpStatus.FORBIDDEN);
         }
 
         bp.setSourceType(req.getSourceType());
@@ -127,7 +128,7 @@ public class ActionItemBlueprintController {
         if (bp.getTenantId() == null && user.getTenantId() != null) {
             throw new BusinessException("FORBIDDEN",
                     "Global blueprints can only be deleted by platform administrators",
-                    org.springframework.http.HttpStatus.FORBIDDEN);
+                    HttpStatus.FORBIDDEN);
         }
 
         blueprintRepository.delete(bp);

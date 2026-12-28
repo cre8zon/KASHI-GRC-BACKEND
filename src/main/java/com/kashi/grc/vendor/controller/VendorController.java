@@ -82,6 +82,7 @@ public class VendorController {
     private static final String[] VENDOR_LIFECYCLE_PERMS = {"vendor.lifecycle"};
 
     // 8.1 Initiate Vendor Onboarding
+    @ResponseStatus(HttpStatus.CREATED)
     @PostMapping("/v1/vendors/onboard")
     @Transactional
     @Operation(summary = "Create vendor and start workflow instance")
@@ -105,7 +106,7 @@ public class VendorController {
         if (utilityService.getLoggedInDataContext().getVendorId() != null && !permissionGate.isPlatform()) {
             throw new com.kashi.grc.common.exception.BusinessException("PERMISSION_DENIED",
                     "Only the organisation can recalculate a vendor's risk.",
-                    org.springframework.http.HttpStatus.FORBIDDEN);
+                    HttpStatus.FORBIDDEN);
         }
         permissionGate.require("vendor.lifecycle", "vendor.edit");
         Long tenantId = utilityService.getLoggedInDataContext().getTenantId();
@@ -362,7 +363,7 @@ public class VendorController {
         if (me.getVendorId() != null && !permissionGate.isPlatform()) {
             throw new com.kashi.grc.common.exception.BusinessException("PERMISSION_DENIED",
                     "Only the organisation can see a vendor's status history.",
-                    org.springframework.http.HttpStatus.FORBIDDEN);
+                    HttpStatus.FORBIDDEN);
         }
         vendorRepository.findByIdAndTenantIdAndIsDeletedFalse(vendorId, me.getTenantId())
                 .orElseThrow(() -> new ResourceNotFoundException("Vendor", vendorId));
@@ -370,7 +371,7 @@ public class VendorController {
         for (var c : statusChangeRepository.findBySubjectTypeAndSubjectIdOrderByIdDesc(
                 com.kashi.grc.usermanagement.domain.AccountStatusChange.VENDOR, vendorId)) {
             if (!me.getTenantId().equals(c.getTenantId())) continue;
-            Map<String, Object> m = new java.util.LinkedHashMap<>();
+            Map<String, Object> m = new LinkedHashMap<>();
             m.put("fromStatus", c.getFromStatus());
             m.put("toStatus", c.getToStatus());
             m.put("reason", c.getReason());
@@ -400,7 +401,7 @@ public class VendorController {
         if (utilityService.getLoggedInDataContext().getVendorId() != null && !permissionGate.isPlatform()) {
             throw new com.kashi.grc.common.exception.BusinessException("PERMISSION_DENIED",
                     "Only the organisation can change a vendor's status.",
-                    org.springframework.http.HttpStatus.FORBIDDEN);
+                    HttpStatus.FORBIDDEN);
         }
         permissionGate.require(VENDOR_LIFECYCLE_PERMS);
 
@@ -483,6 +484,7 @@ public class VendorController {
     }
 
     // Create Contract
+    @ResponseStatus(HttpStatus.CREATED)
     @PostMapping("/v1/vendors/{vendorId}/contracts")
     @Operation(summary = "Create a contract for a vendor")
     public ResponseEntity<ApiResponse<ContractResponse>> createContract(
@@ -624,7 +626,7 @@ public class VendorController {
         // fine.
         //
         // LinkedHashMap accepts nulls. Same keys, same order, no throw.
-        Map<String, Object> out = new java.util.LinkedHashMap<>();
+        Map<String, Object> out = new LinkedHashMap<>();
         out.put("workflowInstanceId", wfResponse.getId());
         out.put("currentStepId",      wfResponse.getCurrentStepId());
         return ResponseEntity.ok(ApiResponse.success(out));
@@ -692,7 +694,7 @@ public class VendorController {
         if (v.getLibraryEntryId() != null) {
             Map<String, Object> net = libraryService.networkFor(v.getLibraryEntryId());
             builder.onKashiGuard((Boolean) net.getOrDefault("onKashiGuard", Boolean.FALSE))
-                    .kashiGuardTrustUrl((String) net.get("kashiGuardTrustUrl"));
+                   .kashiGuardTrustUrl((String) net.get("kashiGuardTrustUrl"));
         }
 
         // Attach active cycle's workflow info

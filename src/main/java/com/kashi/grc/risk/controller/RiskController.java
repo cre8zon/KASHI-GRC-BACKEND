@@ -72,6 +72,7 @@ public class RiskController {
 
     // ── Create ────────────────────────────────────────────────────────────────
 
+    @ResponseStatus(HttpStatus.CREATED)
     @PostMapping
     @Operation(summary = "Raise a risk into the register")
     public ResponseEntity<ApiResponse<RiskResponse>> create(@Valid @RequestBody RiskRequest req) {
@@ -333,6 +334,7 @@ public class RiskController {
                 riskService.listLinkedControls(id, tenantId)));
     }
 
+    @ResponseStatus(HttpStatus.CREATED)
     @PostMapping("/{id}/controls")
     @Operation(summary = "Link a library control that treats this risk")
     public ResponseEntity<ApiResponse<RiskResponse.LinkedControl>> linkControl(
@@ -383,6 +385,7 @@ public class RiskController {
 
     // ── Library adoption ──────────────────────────────────────────────────────
 
+    @ResponseStatus(HttpStatus.CREATED)
     @PostMapping("/library/adopt-all")
     @Operation(summary = "Adopt every platform risk scenario not already adopted by this tenant")
     public ResponseEntity<ApiResponse<Map<String, Object>>> adoptAll(
@@ -421,6 +424,7 @@ public class RiskController {
      * scenarios in the library, adopt-all is the wrong default for most
      * tenants — a register of 130 unassessed risks gets abandoned, not worked.
      */
+    @ResponseStatus(HttpStatus.CREATED)
     @PostMapping("/library/{id}/adopt")
     @Operation(summary = "Adopt one platform risk scenario into this tenant's register")
     public ResponseEntity<ApiResponse<RiskResponse>> adoptOne(

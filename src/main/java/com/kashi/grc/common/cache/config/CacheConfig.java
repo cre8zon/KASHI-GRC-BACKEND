@@ -82,6 +82,24 @@ public class CacheConfig implements CachingConfigurer {
     @Value("${spring.data.redis.password:}")
     private String redisPassword;
 
+    /**
+     * Test report F-01 (25-user hang). The factory was built with Lettuce's
+     * defaults: a 60-second command timeout. A slow or briefly unreachable
+     * Redis therefore made every cached call wait up to a minute — several
+     * cached calls per request, five failures before RedisCircuitBreaker opens —
+     * which is exactly "requests hang for minutes, no 5xx, recovers on its own".
+     * With a short timeout a Redis problem costs ~1 s, trips the breaker within
+     * a few calls, and every request falls back to the database.
+     */
+    @Value("${kashi.redis.command-timeout-ms:1000}")
+    private long redisCommandTimeoutMs;
+
+    @Value("${kashi.redis.connect-timeout-ms:2000}")
+    private long redisConnectTimeoutMs;
+
+    @Value("${spring.data.redis.ssl.enabled:false}")
+    private boolean redisSsl;
+
     // ── Connection ──────────────────────────────────────────────────
 
     @Bean
@@ -90,7 +108,20 @@ public class CacheConfig implements CachingConfigurer {
         if (redisPassword != null && !redisPassword.isBlank()) {
             config.setPassword(redisPassword);
         }
-        return new LettuceConnectionFactory(config);
+        io.lettuce.core.ClientOptions clientOptions = io.lettuce.core.ClientOptions.builder()
+                .socketOptions(io.lettuce.core.SocketOptions.builder()
+                        .connectTimeout(Duration.ofMillis(redisConnectTimeoutMs))
+                        .build())
+                // Fail fast while disconnected instead of queueing commands
+                // behind a reconnect that may take a long time.
+                .disconnectedBehavior(io.lettuce.core.ClientOptions.DisconnectedBehavior.REJECT_COMMANDS)
+                .build();
+        org.springframework.data.redis.connection.lettuce.LettuceClientConfiguration.LettuceClientConfigurationBuilder client =
+                org.springframework.data.redis.connection.lettuce.LettuceClientConfiguration.builder()
+                        .commandTimeout(Duration.ofMillis(redisCommandTimeoutMs))
+                        .clientOptions(clientOptions);
+        if (redisSsl) client.useSsl();
+        return new LettuceConnectionFactory(config, client.build());
     }
 
     // ── Cache manager ───────────────────────────────────────────────
@@ -297,7 +328,19 @@ public class CacheConfig implements CachingConfigurer {
         perCache.put(CacheNames.AUDIT_POLICY_LIST, untypedListConfig);
         perCache.put(CacheNames.AUDIT_TEST_LIST,   untypedListConfig);
 
-        return RedisCacheManager.builder(connectionFactory)
+        // SCAN, not KEYS, when a whole cache is cleared. The library lists (and
+        // others) are evicted with allEntries=true on every write, and the default
+        // writer runs KEYS <cache>::* for that — a command that blocks the whole
+        // Redis server while it walks every key. Under the write tests that meant
+        // every cached read on every endpoint queued behind each clear, which is
+        // the "waiting for something shared" swing the QA report measured on
+        // audit/library/tests (F-05). SCAN walks in batches and never blocks.
+        org.springframework.data.redis.cache.RedisCacheWriter cacheWriter =
+                org.springframework.data.redis.cache.RedisCacheWriter.nonLockingRedisCacheWriter(
+                        connectionFactory,
+                        org.springframework.data.redis.cache.BatchStrategies.scan(500));
+
+        return RedisCacheManager.builder(cacheWriter)
                 .cacheDefaults(defaults)
                 .withInitialCacheConfigurations(perCache)
                 .build();

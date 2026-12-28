@@ -31,6 +31,7 @@ public class RiskTemplateMappingController {
     private final UtilityService                utilityService;
     private final com.kashi.grc.common.security.PermissionGate permissionGate;
 
+    @ResponseStatus(HttpStatus.CREATED)
     @PostMapping
     @Transactional
     @Operation(summary = "Replace all global risk-to-template mappings (Platform Admin only)")

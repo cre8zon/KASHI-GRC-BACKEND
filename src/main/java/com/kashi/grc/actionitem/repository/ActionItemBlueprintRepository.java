@@ -13,4 +13,7 @@ public interface ActionItemBlueprintRepository
             ActionItemBlueprintRepositoryCustom {
 
     Optional<ActionItemBlueprint> findByBlueprintCode(String code);
+
+    /** Batch lookup for list endpoints (guard rules list — test report F-04). */
+    java.util.List<ActionItemBlueprint> findByBlueprintCodeIn(java.util.Collection<String> codes);
 }

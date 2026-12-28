@@ -129,6 +129,15 @@ public class AuditTestInstance extends TenantAwareEntity {
     @Column(name = "run_at")
     private LocalDateTime runAt;
 
+    /** The library test's attributes (steps_json) as they were when the engagement started. */
+    @Column(name = "steps_snapshot", columnDefinition = "TEXT")
+    private String stepsSnapshot;
+
+    // ── Reviewer sign-off (Round 4) — the preparer is runByUserId ───────────
+    @Column(name = "reviewed_by")  private Long reviewedBy;
+    @Column(name = "reviewed_at")  private LocalDateTime reviewedAt;
+    @Column(name = "review_notes", columnDefinition = "TEXT") private String reviewNotes;
+
     /** null for automated runs; user ID for manual runs */
     @Column(name = "run_by_user_id")
     private Long runByUserId;

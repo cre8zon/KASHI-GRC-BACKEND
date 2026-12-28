@@ -44,6 +44,9 @@ public class AuditEngagementResponse {
     private LocalDateTime updatedAt;
     private LocalDate plannedStart;
     private LocalDate plannedEnd;
+    private String    auditKind;
+    private LocalDate periodStart;
+    private LocalDate periodEnd;
     private String listScreenKey;
     private String detailScreenKey;
 }

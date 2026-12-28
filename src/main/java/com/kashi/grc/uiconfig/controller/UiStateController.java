@@ -51,6 +51,7 @@ public class UiStateController {
     }
 
     // ── Admin CRUD ─────────────────────────────────────────────────
+    @ResponseStatus(HttpStatus.CREATED)
     @PostMapping("/v1/admin/ui/states")
     @Operation(summary = "Create a UI state definition")
     public ResponseEntity<ApiResponse<UiStateResponse>> create(

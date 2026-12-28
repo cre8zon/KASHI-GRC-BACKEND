@@ -370,7 +370,14 @@ public class UserServiceImpl implements UserService {
                 effectiveTenantId, permission)
                 : null;
 
-        return dbRepository.findAll(
+        // findAllBulk, not findAll: the per-row mapper looked up each user's
+        // membership twice and the firm tenant once (plus lazy roles and
+        // attributes) — 4-5 round trips per row against a remote database, which
+        // is what put GET /v1/users at ~2.5 s in the QA run (F-06). The bulk
+        // mapper resolves the whole page's memberships and firm names in two
+        // queries; roles and attributes batch through
+        // hibernate.default_batch_fetch_size.
+        return dbRepository.findAllBulk(
                 User.class,
                 pageDetails,
                 (cb, root) -> {
@@ -467,8 +474,31 @@ public class UserServiceImpl implements UserService {
                         "department", root.get("department"),
                         "jobtitle",   root.get("jobTitle")
                 ),
-                this::toResponse
+                this::toResponses
         );
+    }
+
+    /** Whole-page mapper for listUsers — firm attribution resolved in two queries, not per row. */
+    private List<UserResponse> toResponses(List<User> users) {
+        Long callerTenant = utilityService.getLoggedInDataContext().getTenantId();
+        Map<Long, Long> firmByUser = new HashMap<>();
+        if (callerTenant != null) {
+            List<Long> ids = users.stream().map(User::getId).filter(Objects::nonNull).toList();
+            if (!ids.isEmpty()) {
+                for (var m : membershipRepository.findByTenantIdAndUserIdIn(callerTenant, ids)) {
+                    if (m.getFirmTenantId() != null) firmByUser.put(m.getUserId(), m.getFirmTenantId());
+                }
+            }
+        }
+        Map<Long, String> firmNames = new HashMap<>();
+        if (!firmByUser.isEmpty()) {
+            tenantRepository.findAllById(new HashSet<>(firmByUser.values()))
+                    .forEach(t -> firmNames.put(t.getId(), t.getName()));
+        }
+        return users.stream().map(u -> {
+            Long firmId = firmByUser.get(u.getId());
+            return toResponse(u, firmId, firmId == null ? null : firmNames.get(firmId));
+        }).collect(Collectors.toList());
     }
 
     /**
@@ -718,6 +748,13 @@ public class UserServiceImpl implements UserService {
     }
 
     private UserResponse toResponse(User user) {
+        Long firmId = firmIdFor(user);
+        String firmName = firmId == null ? null
+                : tenantRepository.findById(firmId).map(t -> t.getName()).orElse(null);
+        return toResponse(user, firmId, firmName);
+    }
+
+    private UserResponse toResponse(User user, Long firmTenantId, String firmName) {
         List<AuthResponse.RoleInfo> roleInfos = user.getRoles().stream()
                 .map(r -> AuthResponse.RoleInfo.builder()
                         .roleId(r.getId())
@@ -737,8 +774,8 @@ public class UserServiceImpl implements UserService {
                 //
                 // Null for home staff, which is exactly how the UI distinguishes
                 // internal from external in the lookup.
-                .firmTenantId(firmIdFor(user))
-                .firmName(firmNameFor(user))
+                .firmTenantId(firmTenantId)
+                .firmName(firmName)
                 .vendorId(user.getVendorId())
                 .email(user.getEmail())
                 .firstName(user.getFirstName())
@@ -801,17 +838,4 @@ public class UserServiceImpl implements UserService {
                 .orElse(null);
     }
 
-    /**
-     * Firm display name.
-     *
-     * NOTE: one extra lookup per user in a list response. Acceptable at lookup
-     * sizes (a search box returns a handful) but NOT for a full user export — if
-     * this ever shows up in a slow-query log, batch it the way
-     * AuditLibraryCacheService batches owner names.
-     */
-    private String firmNameFor(User user) {
-        Long firmId = firmIdFor(user);
-        if (firmId == null) return null;
-        return tenantRepository.findById(firmId).map(t -> t.getName()).orElse(null);
-    }
 }

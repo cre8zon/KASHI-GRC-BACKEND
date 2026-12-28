@@ -258,7 +258,8 @@ public class EvidenceService {
                 .reviewedBy(l.getReviewedBy())
                 .reviewedAt(l.getReviewedAt())
                 .reviewerNote(l.getReviewerNote())
-                .linkedAt(l.getLinkedAt());
+                .linkedAt(l.getLinkedAt())
+                .partialMatch(Boolean.TRUE.equals(l.getPartialMatch()));
 
         if (r != null) {
             b.evidenceTitle(r.getTitle())
@@ -273,7 +274,8 @@ public class EvidenceService {
                     .automationMessage(r.getAutomationMessage())
                     .collectedAt(r.getCollectedAt())
                     .integrationKey(r.getIntegrationKey())
-                    .rawPayload(r.getRawPayload());
+                    .rawPayload(r.getRawPayload())
+                    .fromLibrary("EVIDENCE_REQUEST".equals(r.getSourceEntityType()));
         }
         return b.build();
     }

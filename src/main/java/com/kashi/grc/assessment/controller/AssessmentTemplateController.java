@@ -62,12 +62,14 @@ public class AssessmentTemplateController {
     private final UtilityService                    utilityService;
     private final CsvImportService                  csvImportService;
     private final com.kashi.grc.common.service.SoftDeleteService softDelete;
-    private final com.kashi.grc.assessment.repository.AssessmentTemplateInstanceRepository templateInstanceRepository;
+    private final AssessmentTemplateInstanceRepository templateInstanceRepository;
+    private final com.kashi.grc.common.security.PermissionGate permissionGate;
 
     // ═══════════════════════════════════════════════════════════
     // TEMPLATE CRUD
     // ═══════════════════════════════════════════════════════════
 
+    @ResponseStatus(HttpStatus.CREATED)
     @PostMapping("/v1/assessment-templates")
     @Operation(summary = "Create a DRAFT assessment template")
     public ResponseEntity<ApiResponse<TemplateResponse>> createTemplate(
@@ -202,7 +204,7 @@ public class AssessmentTemplateController {
         if (!isSystem) {
             throw new BusinessException("FORBIDDEN",
                     "Only Platform Admin can unpublish templates",
-                    org.springframework.http.HttpStatus.FORBIDDEN);
+                    HttpStatus.FORBIDDEN);
         }
         log.info("[TEMPLATE] Unpublishing template | id={}", templateId);
 
@@ -368,6 +370,7 @@ public class AssessmentTemplateController {
     // SECTION MAPPING INTO TEMPLATE
     // ═══════════════════════════════════════════════════════════
 
+    @ResponseStatus(HttpStatus.CREATED)
     @PostMapping("/v1/assessment-templates/{templateId}/sections/{sectionId}")
     @Operation(summary = "Map an existing library section into a template")
     public ResponseEntity<ApiResponse<Map<String, Object>>> mapSectionToTemplate(
@@ -429,6 +432,7 @@ public class AssessmentTemplateController {
     // QUESTION MAPPING INTO SECTION (within a template context)
     // ═══════════════════════════════════════════════════════════
 
+    @ResponseStatus(HttpStatus.CREATED)
     @PostMapping("/v1/assessment-sections/{sectionId}/questions/{questionId}")
     @Operation(summary = "Map a library question into a section with weight/mandatory/order")
     public ResponseEntity<ApiResponse<Map<String, Object>>> mapQuestionToSection(
@@ -439,8 +443,7 @@ public class AssessmentTemplateController {
         log.info("[TEMPLATE] Mapping question id={} into section id={} | weight={} | mandatory={}",
                 questionId, sectionId, req.getWeight(), req.getIsMandatory());
 
-        sectionRepository.findById(sectionId)
-                .orElseThrow(() -> new ResourceNotFoundException("AssessmentSection", sectionId));
+        requireSectionEditable(sectionId);
         questionRepository.findById(questionId)
                 .orElseThrow(() -> new ResourceNotFoundException("AssessmentQuestion", questionId));
 
@@ -477,6 +480,7 @@ public class AssessmentTemplateController {
             @RequestBody SectionQuestionRequest req) {
 
         log.info("[TEMPLATE] Updating question mapping | sectionId={} | questionId={}", sectionId, questionId);
+        requireSectionEditable(sectionId);
 
         SectionQuestionMapping sqm = sectionQuestionMappingRepository
                 .findBySectionIdAndQuestionId(sectionId, questionId)
@@ -503,6 +507,7 @@ public class AssessmentTemplateController {
             @PathVariable Long sectionId, @PathVariable Long questionId) {
 
         log.info("[TEMPLATE] Unmapping question id={} from section id={}", questionId, sectionId);
+        requireSectionEditable(sectionId);
         sectionQuestionMappingRepository.deleteBySectionIdAndQuestionId(sectionId, questionId);
         evictTemplatesContainingSection(sectionId);
         log.info("[TEMPLATE] Question id={} unmapped from section id={}", questionId, sectionId);
@@ -541,6 +546,40 @@ public class AssessmentTemplateController {
     // ═══════════════════════════════════════════════════════════
     // PRIVATE HELPERS
     // ═══════════════════════════════════════════════════════════
+
+    /**
+     * Who may change which questions a section holds (test report F-03).
+     *
+     * These three endpoints had no check at all: vendor, auditee and auditor
+     * users could add questions to any section, including another
+     * organisation's and the platform library's.
+     *
+     *   - Platform operators: any section.
+     *   - Everyone else: must hold ASSESSMENT_CREATE (the permission the
+     *     Assessment Templates page is gated on) on the organisation side,
+     *     and the section must belong to their own organisation. A platform
+     *     library section (tenant_id NULL) is shared by every organisation,
+     *     so editing it from one org would change it for all of them.
+     *
+     * The side check is on Role.side, which is structural — not a role name.
+     */
+    private void requireSectionEditable(Long sectionId) {
+        AssessmentSection section = sectionRepository.findById(sectionId)
+                .orElseThrow(() -> new ResourceNotFoundException("AssessmentSection", sectionId));
+        if (permissionGate.isPlatform()) return;
+
+        permissionGate.require("ASSESSMENT_CREATE");
+        if (!permissionGate.has("SIDE_ORGANIZATION")) {
+            throw new BusinessException("PERMISSION_DENIED",
+                    "You do not have permission to perform this action.", HttpStatus.FORBIDDEN);
+        }
+        Long callerTenant = utilityService.getLoggedInDataContext().getTenantId();
+        if (section.getTenantId() == null || !section.getTenantId().equals(callerTenant)) {
+            throw new BusinessException("SECTION_NOT_EDITABLE",
+                    "This section belongs to the platform library or another organisation "
+                            + "and cannot be changed here.", HttpStatus.FORBIDDEN);
+        }
+    }
 
     private AssessmentTemplate findTemplate(Long templateId, boolean isSystem, Long callerTenantId) {
         return templateRepository.findById(templateId)

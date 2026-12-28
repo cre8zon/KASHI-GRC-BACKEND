@@ -94,6 +94,8 @@ public class AuditEngagementService {
     private final ControlAccessGuard                        controlAccessGuard;
     private final AuditObligationService                    obligationService;
     private final AuditControlInstanceTestMappingRepository controlTestMappingRepository;
+    private final AuditTestInstanceRepository               testInstanceRepository;
+    private final AuditPeriodService                        periodService;
     private final com.kashi.grc.usermanagement.repository.UserTenantMembershipRepository membershipRepository;
     private final com.kashi.grc.usermanagement.service.role.PermissionHolderService permissionHolderService;
 
@@ -156,6 +158,7 @@ public class AuditEngagementService {
      *                       engagement) must NOT start in that case.
      */
     public AuditEngagementResponse create(AuditEngagementRequest req, Long createdBy, Long tenantId, boolean startWorkflow) {
+        validatePeriod(req.getAuditKind(), req.getPeriodStart(), req.getPeriodEnd());
         // Project is optional — standalone engagement without project is supported.
         // findByTenantIdAndId() only matches tenant-owned projects and misses GLOBAL
         // projects (tenantId=NULL in DB). Use findById() + explicit filter instead so
@@ -214,6 +217,9 @@ public class AuditEngagementService {
                 // FIX: request has LocalDate, domain has LocalDateTime — convert with atStartOfDay()
                 .plannedStart(req.getPlannedStart() != null ? req.getPlannedStart().atStartOfDay() : null)
                 .plannedEnd(req.getPlannedEnd()     != null ? req.getPlannedEnd().atStartOfDay()   : null)
+                .auditKind(req.getAuditKind())
+                .periodStart(req.getPeriodStart())
+                .periodEnd(req.getPeriodEnd())
                 .snapshotStatus(req.getTemplateId() != null ? "PROVISIONING" : null)
                 .build();
 
@@ -1710,12 +1716,50 @@ public class AuditEngagementService {
             throw new BusinessException("EVIDENCE_REQUIRED",
                     "Attach evidence before concluding this control effective, or record an override reason");
         }
+        // Engagements with an audit period: the evidence must not all pre-date it.
+        if (positiveConclusion && !override
+                && !periodService.hasLiveEvidenceInPeriod(control.getEngagementId(), control.getTenantId(), controlInstanceId)) {
+            throw new BusinessException("EVIDENCE_OUT_OF_PERIOD",
+                    "All the evidence for this control is dated before the audit period. Add evidence from the period, "
+                            + "or record an override reason to conclude it effective anyway.");
+        }
+
+        // What the required tests give. A positive conclusion while one of them
+        // FAILED is a judgement the auditor must explain (compensating control,
+        // failure outside the period…): refused without an override reason.
+        List<AuditTestInstance> requiredTests = testInstanceRepository.findAllById(
+                controlTestMappingRepository.findRequiredTestInstanceIdsByControlInstanceId(controlInstanceId));
+        List<String> failedTests = requiredTests.stream()
+                .filter(t -> t.getTestResult() == AuditTestInstance.TestResult.FAIL)
+                .map(t -> t.getTestRefSnapshot() != null ? t.getTestRefSnapshot() : t.getTestNameSnapshot())
+                .toList();
+        if (positiveConclusion && !override && !failedTests.isEmpty()) {
+            throw new BusinessException("REQUIRED_TEST_FAILED",
+                    "Required test" + (failedTests.size() == 1 ? " " : "s ") + String.join(", ", failedTests)
+                            + (failedTests.size() == 1 ? " has" : " have") + " failed. Conclude the control ineffective, "
+                            + "or record an override reason to conclude it effective anyway.");
+        }
+        AuditControlInstance.TestResult derived = AuditTestPolicySnapshotService.deriveFrom(
+                requiredTests.stream().map(AuditTestInstance::getTestResult).toList());
         if (override) {
             log.warn("[AUDIT] Evidence gate overridden | controlInstanceId={} by={} reason={}",
                     controlInstanceId, testedBy, req.getEvidenceOverrideReason());
         }
 
+        // A new conclusion needs a new review: clear any reviewer sign-off.
+        if (control.getTestResult() != req.getTestResult()) {
+            control.setReviewedBy(null);
+            control.setReviewedAt(null);
+        }
+        // A fresh conclusion settles any drift that was flagged on the old one.
+        control.setDriftDetectedAt(null);
+        control.setDriftNote(null);
         control.setTestResult(req.getTestResult());
+        // A hand-recorded result that differs from the tests is kept when a test
+        // later changes; one that matches the tests (or a control with no
+        // required tests) follows them as before.
+        control.setResultSetManually(derived != null && derived != req.getTestResult());
+        control.setConclusionOverrideReason(override ? req.getEvidenceOverrideReason().trim() : null);
         // Only overwrite what the caller sent — the fieldwork tab sends notes but
         // no procedure, and must not wipe a procedure recorded from the list.
         if (req.getTestNotes()     != null) control.setTestNotes(req.getTestNotes());
@@ -1750,13 +1794,46 @@ public class AuditEngagementService {
     }
 
     /** See recordControlResult — the union of what both endpoints used to accept. */
+    /**
+     * The audit period must make sense for its kind. All three null = not set
+     * (allowed: older engagements and internal reviews without a period).
+     *   POINT_IN_TIME  needs periodEnd (the "as of" date); periodStart is ignored
+     *   PERIOD         needs both, start on or before end
+     *   ROLLING        needs periodStart; periodEnd stays open
+     */
+    public static void validatePeriod(AuditEngagement.AuditKind kind, java.time.LocalDate start, java.time.LocalDate end) {
+        if (kind == null) {
+            if (start != null || end != null)
+                throw new BusinessException("AUDIT_PERIOD_INVALID", "Choose the kind of audit (point in time, period or rolling) for this period.");
+            return;
+        }
+        switch (kind) {
+            case POINT_IN_TIME -> {
+                if (end == null) throw new BusinessException("AUDIT_PERIOD_INVALID", "A point-in-time audit needs the date it is as of (period end).");
+            }
+            case PERIOD -> {
+                if (start == null || end == null)
+                    throw new BusinessException("AUDIT_PERIOD_INVALID", "A period audit needs both the start and the end of the period under review.");
+                if (start.isAfter(end))
+                    throw new BusinessException("AUDIT_PERIOD_INVALID", "The audit period starts after it ends.");
+            }
+            case ROLLING -> {
+                if (start == null) throw new BusinessException("AUDIT_PERIOD_INVALID", "A rolling audit needs the date it starts from.");
+                if (end != null && start.isAfter(end))
+                    throw new BusinessException("AUDIT_PERIOD_INVALID", "The audit period starts after it ends.");
+            }
+        }
+    }
+
     private boolean hasEvidenceForConclusion(AuditControlInstance control) {
         Long id = control.getId();
         if (control.isAuditeeEvidenceSubmitted()) return true;
-        if (evidenceLinkRepository.countAcceptedForEntity("AUDIT_CONTROL_INSTANCE", id) > 0) return true;
-        if (!evidenceLinkRepository.entityIdsWithAnyLink("AUDIT_CONTROL_INSTANCE", List.of(id)).isEmpty()) return true;
+        // LIVE links only (pending review, accepted, verified by automation).
+        // This used to count ANY link, so evidence the auditor had REJECTED, or
+        // that had EXPIRED, still let the control be concluded effective.
+        if (!evidenceLinkRepository.entityIdsWithLiveLink("AUDIT_CONTROL_INSTANCE", List.of(id)).isEmpty()) return true;
         List<Long> requiredTests = controlTestMappingRepository.findRequiredTestInstanceIdsByControlInstanceId(id);
-        return !evidenceLinkRepository.entityIdsWithAnyLink("AUDIT_TEST_INSTANCE", requiredTests).isEmpty();
+        return !evidenceLinkRepository.entityIdsWithLiveLink("AUDIT_TEST_INSTANCE", requiredTests).isEmpty();
     }
 
     // ── SUBMISSION ────────────────────────────────────────────────────────────
@@ -2558,6 +2635,9 @@ public class AuditEngagementService {
                 // FIX: response expects LocalDate, domain has LocalDateTime — convert with toLocalDate()
                 .plannedStart(e.getPlannedStart() != null ? e.getPlannedStart().toLocalDate() : null)
                 .plannedEnd(e.getPlannedEnd()     != null ? e.getPlannedEnd().toLocalDate()   : null)
+                .auditKind(e.getAuditKind() != null ? e.getAuditKind().name() : null)
+                .periodStart(e.getPeriodStart())
+                .periodEnd(e.getPeriodEnd())
                 .listScreenKey(e.getListScreenKey()).detailScreenKey(e.getDetailScreenKey())
                 .build();
     }

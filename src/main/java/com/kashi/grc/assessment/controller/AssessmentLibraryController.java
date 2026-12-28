@@ -63,6 +63,7 @@ public class AssessmentLibraryController {
     // OPTIONS
     // ═══════════════════════════════════════════════════════════
 
+    @ResponseStatus(HttpStatus.CREATED)
     @PostMapping("/options")
     @Operation(summary = "Create a reusable response option")
     public ResponseEntity<ApiResponse<OptionResponse>> createOption(
@@ -87,6 +88,11 @@ public class AssessmentLibraryController {
     public ResponseEntity<ApiResponse<OptionResponse>> updateOption(
             @PathVariable Long optionId, @RequestBody OptionCreateRequest req) {
 
+        // An empty body was a silent 200 no-op (test report F-11).
+        if ((req.getOptionValue() == null || req.getOptionValue().isBlank()) && req.getScore() == null)
+            throw new com.kashi.grc.common.exception.BusinessException("NOTHING_TO_UPDATE",
+                    "The request has none of the fields this update accepts.",
+                    HttpStatus.UNPROCESSABLE_ENTITY);
         log.info("[LIBRARY] Updating option | id={}", optionId);
         AssessmentQuestionOption opt = optionRepository.findById(optionId)
                 .orElseThrow(() -> new ResourceNotFoundException("Option", optionId));
@@ -151,6 +157,7 @@ public class AssessmentLibraryController {
     // QUESTIONS
     // ═══════════════════════════════════════════════════════════
 
+    @ResponseStatus(HttpStatus.CREATED)
     @PostMapping("/questions")
     @Transactional
     @Operation(summary = "Create a library question and link options via join table")
@@ -186,6 +193,15 @@ public class AssessmentLibraryController {
     public ResponseEntity<ApiResponse<LibraryQuestionResponse>> updateQuestion(
             @PathVariable Long questionId, @RequestBody LibraryQuestionCreateRequest req) {
 
+        // An empty body {} reached the tag rule below with questionTag == null
+        // and CLEARED the question's tag — silently dropping it from guard
+        // evaluation (test report F-11). Every screen sends questionText, so a
+        // body with none of the fields is refused instead.
+        if (req.getQuestionText() == null && req.getResponseType() == null && req.getQuestionTag() == null
+                && req.getRequiresEvidence() == null && (req.getOptionIds() == null || req.getOptionIds().isEmpty()))
+            throw new com.kashi.grc.common.exception.BusinessException("NOTHING_TO_UPDATE",
+                    "The request has none of the fields this update accepts.",
+                    HttpStatus.UNPROCESSABLE_ENTITY);
         log.info("[LIBRARY] Updating question | id={}", questionId);
         AssessmentQuestion q = questionRepository.findById(questionId)
                 .orElseThrow(() -> new ResourceNotFoundException("AssessmentQuestion", questionId));
@@ -421,6 +437,7 @@ public class AssessmentLibraryController {
     // SECTIONS (standalone library sections)
     // ═══════════════════════════════════════════════════════════
 
+    @ResponseStatus(HttpStatus.CREATED)
     @PostMapping("/sections")
     @Operation(summary = "Create a standalone reusable section")
     public ResponseEntity<ApiResponse<SectionResponse>> createSection(
@@ -444,6 +461,10 @@ public class AssessmentLibraryController {
     public ResponseEntity<ApiResponse<SectionResponse>> updateSection(
             @PathVariable Long sectionId, @RequestBody SectionCreateRequest req) {
 
+        // An empty body was a silent 200 no-op (test report F-11).
+        if (req.getName() == null || req.getName().isBlank())
+            throw new com.kashi.grc.common.exception.BusinessException("FIELD_REQUIRED",
+                    "'name' is required.", HttpStatus.UNPROCESSABLE_ENTITY);
         log.info("[LIBRARY] Updating section | id={}", sectionId);
         AssessmentSection section = sectionRepository.findById(sectionId)
                 .orElseThrow(() -> new ResourceNotFoundException("AssessmentSection", sectionId));

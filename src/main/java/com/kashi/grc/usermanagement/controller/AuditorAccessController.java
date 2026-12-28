@@ -70,6 +70,7 @@ public class AuditorAccessController {
 
     // ══════════════════════ CLIENT SIDE ══════════════════════════════════════
 
+    @ResponseStatus(HttpStatus.CREATED)
     @PostMapping("/grants")
     @Operation(summary = "Admit an audit firm to this tenant")
     @Transactional
@@ -284,6 +285,7 @@ public class AuditorAccessController {
         return ResponseEntity.ok(ApiResponse.success(out));
     }
 
+    @ResponseStatus(HttpStatus.CREATED)
     @PostMapping("/clients/{clientTenantId}/auditors")
     @Operation(summary = "Assign one of this firm's auditors to a client")
     @Transactional
@@ -437,6 +439,7 @@ public class AuditorAccessController {
     // FirmAccessGrant the client-initiated path creates, so nothing about who
     // controls access changes — only who starts the conversation.
 
+    @ResponseStatus(HttpStatus.CREATED)
     @PostMapping("/requests")
     @Operation(summary = "Firm asks a client for access, identified by the client's tenant code")
     @Transactional

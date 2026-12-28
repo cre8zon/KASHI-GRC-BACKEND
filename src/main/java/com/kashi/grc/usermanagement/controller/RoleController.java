@@ -41,6 +41,7 @@ public class RoleController {
     private final PermissionRepository permissionRepository;
 
     // ── CREATE ROLE (legacy — tenantId from JWT) ──────────────────
+    @ResponseStatus(HttpStatus.CREATED)
     @PostMapping("/v1/roles")
     @Operation(summary = "Create custom role for tenant (tenantId from JWT)")
     public ResponseEntity<ApiResponse<RoleInfoResponse>> createRole(
@@ -58,6 +59,7 @@ public class RoleController {
      * tenantId in the path is for routing clarity — actual tenant enforcement
      * is done in RoleServiceImpl via JWT (consistent with rest of the platform).
      */
+    @ResponseStatus(HttpStatus.CREATED)
     @PostMapping("/v1/tenants/{tenantId}/roles")
     @Operation(summary = "Create role scoped to a specific tenant")
     public ResponseEntity<ApiResponse<RoleInfoResponse>> createTenantRole(
@@ -200,6 +202,7 @@ public class RoleController {
         };
     }
 
+    @ResponseStatus(HttpStatus.CREATED)
     @PostMapping("/v1/permissions")
     @Operation(summary = "Create a new permission")
     public ResponseEntity<ApiResponse<Map<String, Object>>> createPermission(

@@ -267,6 +267,7 @@ public class ActionItemController {
      *   entityId:   the specific item being delegated
      *   navContext: JSON string with route and any context the assignee needs
      */
+    @ResponseStatus(HttpStatus.CREATED)
     @PostMapping("/v1/action-items")
     @Operation(summary = "Create an action item — module-agnostic, use navContext for routing")
     public ResponseEntity<ApiResponse<ActionItemResponse>> create(

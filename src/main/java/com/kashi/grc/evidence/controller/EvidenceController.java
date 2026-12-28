@@ -64,6 +64,7 @@ public class EvidenceController {
 
     // ── Evidence records ──────────────────────────────────────────────────────
 
+    @ResponseStatus(HttpStatus.CREATED)
     @PostMapping
     @Operation(summary = "Upload evidence record and trigger cross-module propagation")
     public ResponseEntity<ApiResponse<EvidenceRecordResponse>> create(
@@ -135,6 +136,7 @@ public class EvidenceController {
                 .toList()));
     }
 
+    @ResponseStatus(HttpStatus.CREATED)
     @PostMapping("/{id}/links")
     @Operation(summary = "Manually link evidence to a target entity",
             description = "Creates an immediately ACCEPTED link — no review needed for manual links.")

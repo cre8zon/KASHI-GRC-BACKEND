@@ -51,13 +51,13 @@ public class AuditTestController {
     private final AuditTestRepository                       testRepository;
     private final AuditControlTestMappingRepository         controlTestMappingRepository;
     private final com.kashi.grc.audit.service.AuditLibraryCacheService libraryCache;
-    private final com.kashi.grc.audit.repository.AuditControlRepository controlRepository;
+    private final AuditControlRepository controlRepository;
     private final AuditTestInstanceRepository               testInstanceRepository;
     private final AuditControlInstanceTestMappingRepository controlInstanceTestMappingRepository;
     private final AuditTestPolicySnapshotService            snapshotService;
     private final UtilityService                            utilityService;
     private final com.kashi.grc.evidence.repository.EvidenceLinkRepository evidenceLinkRepository;
-    private final com.kashi.grc.audit.repository.AuditControlInstanceRepository controlInstanceRepository;
+    private final AuditControlInstanceRepository controlInstanceRepository;
     private final com.kashi.grc.audit.service.ControlAccessGuard      controlAccessGuard;
     private final com.kashi.grc.audit.service.AuditObligationService  obligationService;
     private final com.kashi.grc.audit.service.AuditFieldworkService   fieldworkService;
@@ -88,7 +88,7 @@ public class AuditTestController {
         // cache key is per TENANT, so it is added after the read, onto a copy.
         boolean sysUser = utilityService.isSystemUser();
         List<Map<String, Object>> out = cached.stream().map(m -> {
-            Map<String, Object> copy = new java.util.LinkedHashMap<>(m);
+            Map<String, Object> copy = new LinkedHashMap<>(m);
             copy.put("editable", !"GLOBAL".equals(m.get("origin")) || sysUser);
             return copy;
         }).collect(Collectors.toList());
@@ -117,12 +117,22 @@ public class AuditTestController {
         return ResponseEntity.ok(ApiResponse.success(result));
     }
 
+    @ResponseStatus(HttpStatus.CREATED)
     @PostMapping("/v1/audit/library/tests")
     @Operation(summary = "Create a new test in the library")
     public ResponseEntity<ApiResponse<Map<String, Object>>> createTest(
             @RequestBody AuditTestRequest req) {
         Long tenantId = utilityService.getLoggedInDataContext().getTenantId();
         Long userId   = utilityService.getLoggedInDataContext().getId();
+
+        // A missing name ended in Map.of("name", null) and a bad enum in
+        // valueOf — both 500s (test report F-02); now 422.
+        if (req.getName() == null || req.getName().isBlank())
+            throw com.kashi.grc.common.util.RequestBodies.missing("name");
+        AuditTest.AutomationType automationType = com.kashi.grc.common.util.RequestBodies.enumOr(
+                req.getAutomationType(), AuditTest.AutomationType.class, "automationType", AuditTest.AutomationType.MANUAL);
+        AuditTest.Frequency frequency = com.kashi.grc.common.util.RequestBodies.enumOr(
+                req.getFrequency(), AuditTest.Frequency.class, "frequency", AuditTest.Frequency.ANNUAL);
 
         // ── Auto-generate testRef if not supplied ────────────────────────────────
         // Pattern: AT-001, AT-002, ... — padded 3-digit sequential per tenant.
@@ -145,11 +155,9 @@ public class AuditTestController {
                 .frameworkRef(req.getFrameworkRef())
                 .controlTag(req.getControlTag() != null
                         ? req.getControlTag().trim().toUpperCase() : null)
-                .automationType(req.getAutomationType() != null
-                        ? AuditTest.AutomationType.valueOf(req.getAutomationType()) : AuditTest.AutomationType.MANUAL)
+                .automationType(automationType)
                 .automationKey(req.getAutomationKey())
-                .frequency(req.getFrequency() != null
-                        ? AuditTest.Frequency.valueOf(req.getFrequency()) : AuditTest.Frequency.ANNUAL)
+                .frequency(frequency)
                 .testProcedure(req.getTestProcedure())
                 .evidenceGuidance(req.getEvidenceGuidance())
                 .createdBy(userId)
@@ -178,7 +186,7 @@ public class AuditTestController {
     private void requireOwnedTest(AuditTest test) {
         if (utilityService.isSystemUser()) return;
         Long caller = utilityService.getLoggedInDataContext().getTenantId();
-        if (java.util.Objects.equals(test.getTenantId(), caller)) return;
+        if (Objects.equals(test.getTenantId(), caller)) return;
 
         log.warn("[AUDIT-TEST] Refused write to test {} (tenant {}) by tenant {}",
                 test.getId(), test.getTenantId(), caller);
@@ -229,7 +237,7 @@ public class AuditTestController {
             if (found.isEmpty()) continue;
 
             // Skipped rather than thrown so a bulk action never aborts halfway.
-            if (!isSystem && !java.util.Objects.equals(found.get().getTenantId(), callerTenant)) {
+            if (!isSystem && !Objects.equals(found.get().getTenantId(), callerTenant)) {
                 skipped++;
                 continue;
             }
@@ -418,7 +426,7 @@ public class AuditTestController {
         // Loaded by id alone — any tenant's test, and the engagement in the path
         // was never compared.
         controlAccessGuard.requireReadable(instance.getTenantId(), instance.getEngagementId());
-        if (!java.util.Objects.equals(instance.getEngagementId(), engagementId)) {
+        if (!Objects.equals(instance.getEngagementId(), engagementId)) {
             throw new ResourceNotFoundException("AuditTestInstance", testInstanceId);
         }
         return ResponseEntity.ok(ApiResponse.success(toTestInstanceMap(instance)));
@@ -440,7 +448,7 @@ public class AuditTestController {
         // authenticated user could record any test result in any tenant, and the
         // cascade below then re-derived every mapped control's result. Same guard
         // as PUT /v1/audit/test-instances/{id}/result.
-        if (!java.util.Objects.equals(instance.getEngagementId(), engagementId)) {
+        if (!Objects.equals(instance.getEngagementId(), engagementId)) {
             throw new ResourceNotFoundException("AuditTestInstance", testInstanceId);
         }
         controlAccessGuard.requireCanRecordTestResult(instance, userId);
@@ -451,7 +459,7 @@ public class AuditTestController {
         // admin Tests tab always does — never refreshed the affected-control
         // count, and used a stricter evidence gate than the other paths. Only
         // the fields actually sent are written.
-        java.util.Map<String, String> fields = new java.util.HashMap<>();
+        Map<String, String> fields = new HashMap<>();
         fields.put("testResult", req.getTestResult());
         if (req.getTesterNotes()   != null) fields.put("testerNotes",   req.getTesterNotes());
         if (req.getFailureDetail() != null) fields.put("failureDetail", req.getFailureDetail());
@@ -503,7 +511,7 @@ public class AuditTestController {
      * List overload. Same key set as the entity version minus testProcedure and
      * evidenceGuidance — see AuditTestSummary for why those are absent.
      */
-    private Map<String, Object> toTestMap(com.kashi.grc.audit.repository.AuditTestSummary t) {
+    private Map<String, Object> toTestMap(AuditTestSummary t) {
         Map<String, Object> m = new LinkedHashMap<>();
         m.put("id",               t.id());
         m.put("name",             t.name());

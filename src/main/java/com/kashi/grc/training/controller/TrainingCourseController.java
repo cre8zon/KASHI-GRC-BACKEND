@@ -77,6 +77,7 @@ public class TrainingCourseController {
      * own tenant. Taking it from the payload would let any tenant write into
      * the shared library.
      */
+    @ResponseStatus(HttpStatus.CREATED)
     @PostMapping
     @Operation(summary = "Create a course")
     public ResponseEntity<ApiResponse<TrainingCourseResponse>> create(
@@ -97,7 +98,7 @@ public class TrainingCourseController {
 
         // One query for the page, so the list can show which courses this
         // tenant requires without opening each one.
-        final java.util.Set<Long> requiredIds = autoAssignService.requiredCourseIds(tenantId);
+        final Set<Long> requiredIds = autoAssignService.requiredCourseIds(tenantId);
 
         // ── origin HAS THREE STATES, NOT TWO ──────────────────────────────────
         // GLOBAL  -> the platform library only   (tenant_id IS NULL)
@@ -189,6 +190,7 @@ public class TrainingCourseController {
 
     // ── Content and quiz ──────────────────────────────────────────────────────
 
+    @ResponseStatus(HttpStatus.CREATED)
     @PostMapping("/{id}/items")
     @Operation(summary = "Add content — draft courses only")
     public ResponseEntity<ApiResponse<TrainingCourseResponse>> addItem(
@@ -198,6 +200,7 @@ public class TrainingCourseController {
                 courseService.addItem(id, req, ctx.getId(), ctx.getTenantId(), isPlatformSide())));
     }
 
+    @ResponseStatus(HttpStatus.CREATED)
     @PostMapping("/{id}/questions")
     @Operation(summary = "Add a quiz question — draft courses only")
     public ResponseEntity<ApiResponse<TrainingCourseResponse>> addQuestion(

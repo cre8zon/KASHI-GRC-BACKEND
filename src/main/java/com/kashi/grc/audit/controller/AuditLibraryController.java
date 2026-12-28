@@ -132,6 +132,7 @@ public class AuditLibraryController {
         )));
     }
 
+    @ResponseStatus(HttpStatus.CREATED)
     @PostMapping("/controls")
     @Operation(summary = "Create a control — Platform Admin → global (tenantId=null), org → private")
     public ResponseEntity<ApiResponse<Map<String, Object>>> createControl(
@@ -301,6 +302,7 @@ public class AuditLibraryController {
         return ResponseEntity.ok(ApiResponse.success(children));
     }
 
+    @ResponseStatus(HttpStatus.CREATED)
     @PostMapping("/sections")
     @Operation(summary = "Create a section — parentId=null for root, parentId=X for child at any depth")
     public ResponseEntity<ApiResponse<Map<String, Object>>> createSection(
@@ -592,15 +594,15 @@ public class AuditLibraryController {
         // 1 query: all controls referenced by those mappings
         Set<Long> controlIds = allMappings.stream()
                 .map(AuditSectionControlMapping::getControlId)
-                .collect(java.util.stream.Collectors.toSet());
+                .collect(Collectors.toSet());
         Map<Long, AuditControl> controlById = controlIds.isEmpty()
                 ? Map.of()
                 : controlRepository.findAllById(controlIds).stream()
-                  .collect(java.util.stream.Collectors.toMap(AuditControl::getId, c -> c));
+                  .collect(Collectors.toMap(AuditControl::getId, c -> c));
 
         // Group mappings by sectionId for O(1) lookup during tree serialisation
         Map<Long, List<AuditSectionControlMapping>> mappingsBySectionId = allMappings.stream()
-                .collect(java.util.stream.Collectors.groupingBy(AuditSectionControlMapping::getSectionId));
+                .collect(Collectors.groupingBy(AuditSectionControlMapping::getSectionId));
 
         // Serialise tree using the pre-loaded maps — zero extra DB queries
         List<Map<String, Object>> tree = nodes.stream()
@@ -621,6 +623,7 @@ public class AuditLibraryController {
         }
     }
 
+    @ResponseStatus(HttpStatus.CREATED)
     @PostMapping("/templates")
     @Operation(summary = "Create a DRAFT template — Platform Admin → global, org → private")
     public ResponseEntity<ApiResponse<Map<String, Object>>> createTemplate(
@@ -958,6 +961,7 @@ public class AuditLibraryController {
         return ResponseEntity.ok(ApiResponse.success(result));
     }
 
+    @ResponseStatus(HttpStatus.CREATED)
     @PostMapping("/projects")
     @Operation(summary = "Create a global audit project — Platform Admin only (tenantId=null)")
     public ResponseEntity<ApiResponse<Map<String, Object>>> createGlobalProject(
@@ -971,7 +975,7 @@ public class AuditLibraryController {
         var ctx = utilityService.getLoggedInDataContext();
 
         // Use MAX on ref to get a globally unique sequence — avoids collisions from count-based approach
-        int year = java.time.LocalDateTime.now().getYear();
+        int year = LocalDateTime.now().getYear();
         String prefix = "PROJ-" + year + "-";
         long seq = projectRepository.findAll().stream()
                 .map(p -> p.getProjectRef())
@@ -1179,7 +1183,7 @@ public class AuditLibraryController {
     private void requireOwnedSection(AuditSection section) {
         if (utilityService.isSystemUser()) return;
         Long caller = utilityService.getLoggedInDataContext().getTenantId();
-        if (java.util.Objects.equals(section.getTenantId(), caller)) return;
+        if (Objects.equals(section.getTenantId(), caller)) return;
 
         log.warn("[AUDIT-LIBRARY] Refused write to section {} (tenant {}) by tenant {}",
                 section.getId(), section.getTenantId(), caller);
@@ -1193,7 +1197,7 @@ public class AuditLibraryController {
     private void requireOwnedTemplate(AuditTemplate template) {
         if (utilityService.isSystemUser()) return;
         Long caller = utilityService.getLoggedInDataContext().getTenantId();
-        if (java.util.Objects.equals(template.getTenantId(), caller)) return;
+        if (Objects.equals(template.getTenantId(), caller)) return;
 
         log.warn("[AUDIT-LIBRARY] Refused write to template {} (tenant {}) by tenant {}",
                 template.getId(), template.getTenantId(), caller);
@@ -1371,7 +1375,7 @@ public class AuditLibraryController {
     @PostMapping("/tests-policies/import")
     @Operation(summary = "Import tests, policies, and their control mappings from extended CSV")
     public ResponseEntity<ApiResponse<CsvImportResult>> importTestsPoliciesCsv(
-            @RequestParam("file") org.springframework.web.multipart.MultipartFile file) {
+            @RequestParam("file") MultipartFile file) {
         var ctx = utilityService.getLoggedInDataContext();
         CsvImportResult result = csvImportExtension.importTestsPoliciesAndMappings(
                 file, ctx.getTenantId(), ctx.getId());
