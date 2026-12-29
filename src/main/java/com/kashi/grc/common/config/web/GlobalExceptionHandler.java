@@ -155,6 +155,38 @@ public class GlobalExceptionHandler {
                 .body(ApiResponse.error("MISSING_PARAMETER", "Missing required value '" + ex.getParameterName() + "'."));
     }
 
+    // ── Multipart / content type (test report F-02: upload-image) ────────
+    // A JSON body, or no "file" part, on a multipart endpoint is the caller's
+    // mistake. Was the 500 catch-all.
+    @ExceptionHandler({org.springframework.web.multipart.support.MissingServletRequestPartException.class,
+                       org.springframework.web.multipart.MultipartException.class})
+    public ResponseEntity<ApiResponse<Void>> handleMultipart(Exception ex) {
+        String part = ex instanceof org.springframework.web.multipart.support.MissingServletRequestPartException m
+                ? m.getRequestPartName() : null;
+        log.warn("[BAD-REQUEST] Multipart: {}", ex.getMessage());
+        return ResponseEntity.status(HttpStatus.BAD_REQUEST)
+                .body(ApiResponse.error("MISSING_FILE", part != null
+                        ? "The request must be multipart/form-data with a '" + part + "' part."
+                        : "The request must be multipart/form-data with a file."));
+    }
+
+    @ExceptionHandler(org.springframework.web.HttpMediaTypeNotSupportedException.class)
+    public ResponseEntity<ApiResponse<Void>> handleMediaType(org.springframework.web.HttpMediaTypeNotSupportedException ex) {
+        return ResponseEntity.status(HttpStatus.UNSUPPORTED_MEDIA_TYPE)
+                .body(ApiResponse.error("UNSUPPORTED_MEDIA_TYPE",
+                        "Content type '" + ex.getContentType() + "' is not supported here."));
+    }
+
+    // A date in the wrong format anywhere in a request is the caller's input,
+    // not a server fault. Was the 500 catch-all.
+    @ExceptionHandler(java.time.format.DateTimeParseException.class)
+    public ResponseEntity<ApiResponse<Void>> handleDateParse(java.time.format.DateTimeParseException ex) {
+        log.warn("[BAD-REQUEST] Date '{}' could not be parsed", ex.getParsedString());
+        return ResponseEntity.status(HttpStatus.BAD_REQUEST)
+                .body(ApiResponse.error("INVALID_DATE",
+                        "'" + ex.getParsedString() + "' is not a valid date. Use yyyy-MM-dd or yyyy-MM-ddTHH:mm:ss."));
+    }
+
     @ExceptionHandler(org.springframework.web.HttpRequestMethodNotSupportedException.class)
     public ResponseEntity<ApiResponse<Void>> handleMethod(org.springframework.web.HttpRequestMethodNotSupportedException ex) {
         return ResponseEntity.status(HttpStatus.METHOD_NOT_ALLOWED)
@@ -230,7 +262,7 @@ public class GlobalExceptionHandler {
     public ResponseEntity<ApiResponse<Void>> handleBusiness(BusinessException ex) {
         log.warn("Business exception [{}]: {}", ex.getErrorCode(), ex.getMessage());
         return ResponseEntity.status(ex.getHttpStatus())
-                .body(ApiResponse.error(com.kashi.grc.common.dto.ErrorResponse.builder()
+                .body(ApiResponse.error(ErrorResponse.builder()
                         .code(ex.getErrorCode())
                         .message(ex.getMessage())
                         .details(ex.getDetails())   // null for the vast majority; @JsonInclude drops it

@@ -72,6 +72,7 @@ public class AuditFindingController {
 
     // ── CREATE ────────────────────────────────────────────────────────────────
 
+    @ResponseStatus(HttpStatus.CREATED)
     @PostMapping("/v1/audit/findings")
     @Operation(summary = "Raise a new audit finding")
     public ResponseEntity<ApiResponse<Map<String, Object>>> create(
@@ -81,8 +82,11 @@ public class AuditFindingController {
         Long tenantId = ctx.getTenantId();
         Long userId   = ctx.getId();
 
-        Long engagementId      = getLong(body, "engagementId");
-        Long controlInstanceId = getLong(body, "controlInstanceId");
+        // engagementId and title are required: a missing engagementId reached
+        // findById(null) and was a 500 (test report F-02); now 422.
+        Long engagementId      = com.kashi.grc.common.util.RequestBodies.requireLong(body, "engagementId");
+        Long controlInstanceId = com.kashi.grc.common.util.RequestBodies.optionalLong(body, "controlInstanceId");
+        com.kashi.grc.common.util.RequestBodies.requireText(body, "title");
 
         // Verify engagement belongs to tenant
         engagementRepository.findById(engagementId)
@@ -390,6 +394,7 @@ public class AuditFindingController {
 
     // ── EXISTING: escalate finding to Issue Management ────────────────────────
 
+    @ResponseStatus(HttpStatus.CREATED)
     @PostMapping("/v1/audit/findings/{id}/escalate-to-issue")
     @Operation(summary = "Escalate finding — creates a linked Issue in Issue Management")
     public ResponseEntity<ApiResponse<Map<String, Object>>> escalateToIssue(

@@ -144,6 +144,15 @@ public class AuditTest extends GlobalOrTenantEntity implements com.kashi.grc.com
     @Column(name = "evidence_guidance", columnDefinition = "TEXT")
     private String evidenceGuidance;
 
+    /**
+     * Test attributes — what is checked on each sample, as a JSON array of
+     * {"key": "approved_before_access", "label": "Approval obtained before access"}.
+     * Frozen onto each engagement's instance (steps_snapshot). A ✗ on any
+     * attribute fails that sample.
+     */
+    @Column(name = "steps_json", columnDefinition = "TEXT")
+    private String stepsJson;
+
     @Column(name = "created_by")
     private Long createdBy;
 
@@ -186,7 +195,7 @@ public class AuditTest extends GlobalOrTenantEntity implements com.kashi.grc.com
     // ddl-auto=update adds the columns on the next boot. sql/113 adds the index.
 
     @Column(name = "is_deleted", nullable = false)
-    @lombok.Builder.Default
+    @Builder.Default
     private boolean isDeleted = false;
 
     @Column(name = "deleted_at")

@@ -10,4 +10,6 @@ public class VendorTierRequest {
     public Boolean requiresSoc2;
     public Boolean requiresIso27001;
     public String description;
+    /** Workflow for vendors in this tier; 0 clears it. */
+    public Long workflowId;
 }

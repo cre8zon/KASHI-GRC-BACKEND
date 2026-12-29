@@ -76,4 +76,10 @@ public class EvidenceLinkResponse {
      * run; simply was never mapped through.
      */
     private String rawPayload;
+
+    /** Covers only part of the target's clause (SUBSET_OF / INTERSECTS_WITH). */
+    private boolean partialMatch;
+
+    /** A version of an evidence-library document (EVIDENCE_REQUEST). */
+    private boolean fromLibrary;
 }

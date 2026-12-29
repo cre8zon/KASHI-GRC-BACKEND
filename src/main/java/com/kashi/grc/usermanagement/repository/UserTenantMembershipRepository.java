@@ -20,6 +20,9 @@ public interface UserTenantMembershipRepository extends JpaRepository<UserTenant
     /** Resolves the active membership for a request — user id from the JWT subject, tenant from the tenant_id claim. */
     Optional<UserTenantMembership> findByUserIdAndTenantId(Long userId, Long tenantId);
 
+    /** One page of users' memberships in one tenant — batches firm attribution in list responses. */
+    List<UserTenantMembership> findByTenantIdAndUserIdIn(Long tenantId, java.util.Collection<Long> userIds);
+
     /** Guests a client has admitted, for the "external auditors" admin screen. */
     List<UserTenantMembership> findByTenantIdAndMembershipType(Long tenantId, String membershipType);
 

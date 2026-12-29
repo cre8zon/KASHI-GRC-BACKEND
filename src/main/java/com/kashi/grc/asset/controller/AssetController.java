@@ -62,6 +62,7 @@ public class AssetController {
 
     // ── Create ────────────────────────────────────────────────────────────────
 
+    @ResponseStatus(HttpStatus.CREATED)
     @PostMapping
     @Operation(summary = "Add an asset to the inventory")
     public ResponseEntity<ApiResponse<AssetResponse>> create(@Valid @RequestBody AssetRequest req) {
@@ -390,6 +391,7 @@ public class AssetController {
         return listLinkedRisks(id);
     }
 
+    @ResponseStatus(HttpStatus.CREATED)
     @PostMapping("/{id}/risks")
     @Operation(summary = "Link a risk this asset is exposed to")
     public ResponseEntity<ApiResponse<AssetResponse.LinkedRisk>> linkRisk(

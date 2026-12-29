@@ -71,6 +71,7 @@ public class IncidentController {
 
     // ── Create ────────────────────────────────────────────────────────────────
 
+    @ResponseStatus(HttpStatus.CREATED)
     @PostMapping
     @Operation(summary = "Report an incident")
     public ResponseEntity<ApiResponse<IncidentResponse>> create(
@@ -343,6 +344,7 @@ public class IncidentController {
                 incidentService.listNotifications(id, tenantId)));
     }
 
+    @ResponseStatus(HttpStatus.CREATED)
     @PostMapping("/{id}/notifications")
     @Operation(summary = "Record that a regime has been notified — upsert by framework")
     public ResponseEntity<ApiResponse<IncidentResponse.Notification>> recordNotification(
@@ -361,6 +363,7 @@ public class IncidentController {
         return ResponseEntity.ok(ApiResponse.success(incidentService.listLinkedAssets(id, tenantId)));
     }
 
+    @ResponseStatus(HttpStatus.CREATED)
     @PostMapping("/{id}/assets")
     @Operation(summary = "Link an affected asset")
     public ResponseEntity<ApiResponse<Void>> linkAsset(
@@ -386,6 +389,7 @@ public class IncidentController {
         return ResponseEntity.ok(ApiResponse.success(incidentService.listLinkedRisks(id, tenantId)));
     }
 
+    @ResponseStatus(HttpStatus.CREATED)
     @PostMapping("/{id}/risks")
     @Operation(summary = "Link a risk that materialised")
     public ResponseEntity<ApiResponse<Void>> linkRisk(

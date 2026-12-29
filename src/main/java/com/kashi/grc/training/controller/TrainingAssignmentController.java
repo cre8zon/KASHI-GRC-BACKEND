@@ -307,6 +307,7 @@ public class TrainingAssignmentController {
         return ResponseEntity.ok(ApiResponse.success());
     }
 
+    @ResponseStatus(HttpStatus.CREATED)
     @PostMapping("/policy")
     @Operation(summary = "Assign an approved policy for reading and acceptance")
     public ResponseEntity<ApiResponse<Map<String, Object>>> assignPolicy(

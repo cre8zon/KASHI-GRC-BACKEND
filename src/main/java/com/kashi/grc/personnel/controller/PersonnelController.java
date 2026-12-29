@@ -67,6 +67,7 @@ public class PersonnelController {
 
     // ── Create ────────────────────────────────────────────────────────────────
 
+    @ResponseStatus(HttpStatus.CREATED)
     @PostMapping
     @Operation(summary = "Add a person to the roster")
     public ResponseEntity<ApiResponse<PersonnelResponse>> create(
@@ -425,6 +426,7 @@ public class PersonnelController {
         return ResponseEntity.ok(ApiResponse.success(personnelService.listExclusions(id, tenantId)));
     }
 
+    @ResponseStatus(HttpStatus.CREATED)
     @PostMapping("/{id}/exclusions")
     @Operation(summary = "Exclude this person from a compliance requirement, with a reason")
     public ResponseEntity<ApiResponse<PersonnelResponse.Exclusion>> addExclusion(
@@ -452,6 +454,7 @@ public class PersonnelController {
         return ResponseEntity.ok(ApiResponse.success(personnelService.listLinkedAssets(id, tenantId)));
     }
 
+    @ResponseStatus(HttpStatus.CREATED)
     @PostMapping("/{id}/assets")
     @Operation(summary = "Record an asset issued to this person")
     public ResponseEntity<ApiResponse<Void>> assignAsset(

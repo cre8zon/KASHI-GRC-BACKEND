@@ -166,6 +166,29 @@ public class AuditControlInstance extends BaseEntity {
     @Column(name = "tested_by")
     private Long testedBy;
 
+    // ── Design vs operating effectiveness (Round 5) ─────────────────────────
+    // Optional split of the conclusion: is the control designed to meet the
+    // requirement (Type 1), and did it operate throughout the period (Type 2).
+    // NULL = not recorded separately; the report shows them only when present.
+    @Enumerated(EnumType.STRING)
+    @Column(name = "design_result", length = 30)    private TestResult designResult;
+    @Enumerated(EnumType.STRING)
+    @Column(name = "operating_result", length = 30) private TestResult operatingResult;
+
+    // ── Drift (Round 5) — an automated check failed after the control was
+    // concluded effective. The conclusion is never changed automatically; the
+    // auditor is told and acknowledges or re-concludes. ─────────────────────
+    @Column(name = "drift_detected_at")  private LocalDateTime driftDetectedAt;
+    @Column(name = "drift_note", columnDefinition = "TEXT") private String driftNote;
+    @Column(name = "drift_acknowledged_at") private LocalDateTime driftAcknowledgedAt;
+    @Column(name = "drift_acknowledged_by") private Long driftAcknowledgedBy;
+    @Column(name = "drift_ack_note", columnDefinition = "TEXT") private String driftAckNote;
+
+    // ── Reviewer sign-off (Round 4) — the preparer is testedBy ──────────────
+    @Column(name = "reviewed_by")  private Long reviewedBy;
+    @Column(name = "reviewed_at")  private LocalDateTime reviewedAt;
+    @Column(name = "review_notes", columnDefinition = "TEXT") private String reviewNotes;
+
     // ── Auditee evidence ──────────────────────────────────────────────────────
 
     @Column(name = "auditee_evidence_submitted", nullable = false)
@@ -212,6 +235,24 @@ public class AuditControlInstance extends BaseEntity {
     @Column(name = "finding_linked", nullable = false)
     @Builder.Default
     private boolean findingLinked = false;
+
+    /**
+     * The auditor recorded this result by hand and it differs from what the
+     * control's required tests give. A later test change then leaves it alone
+     * (cascadeDeriveControlResults) instead of silently replacing a judgement.
+     * Cleared when the auditor records a result that matches the tests again.
+     */
+    @Column(name = "result_set_manually", nullable = false)
+    @Builder.Default
+    private boolean resultSetManually = false;
+
+    /**
+     * Why the auditor concluded without the usual support: no live evidence,
+     * or effective despite a failed required test. Kept on the control (it used
+     * to be only logged) so the work paper and the report can show it.
+     */
+    @Column(name = "conclusion_override_reason", length = 2000)
+    private String conclusionOverrideReason;
 
     /** Issue.id — loose coupling, no FK, keeps modules independent */
     @Column(name = "finding_issue_id")

@@ -65,6 +65,8 @@ public class VendorController {
     private final VendorAssessmentCycleRepository cycleRepository;
     private final AssessmentTemplateInstanceRepository templateInstanceRepository;
     private final UserRepository userRepository;
+    private final com.kashi.grc.vendor.service.VendorProfileService profileService;
+    private final com.kashi.grc.vendor.library.service.VendorLibraryService libraryService;
     private final com.kashi.grc.common.security.PermissionGate permissionGate;
     private final com.kashi.grc.common.security.LiveSessionRegistry liveSessions;
     private final com.kashi.grc.usermanagement.repository.AccountStatusChangeRepository statusChangeRepository;
@@ -80,11 +82,15 @@ public class VendorController {
     private static final String[] VENDOR_LIFECYCLE_PERMS = {"vendor.lifecycle"};
 
     // 8.1 Initiate Vendor Onboarding
+    @ResponseStatus(HttpStatus.CREATED)
     @PostMapping("/v1/vendors/onboard")
     @Transactional
     @Operation(summary = "Create vendor and start workflow instance")
     public ResponseEntity<ApiResponse<VendorOnboardResponse>> onboard(
-            @Valid @RequestBody VendorOnboardRequest req) {
+            @Valid @RequestBody VendorOnboardRequest req,
+            // Set when onboarding from a Vendor Library entry ("Add to my vendors").
+            @RequestParam(required = false) Long libraryEntryId) {
+        if (libraryEntryId != null && req.getLibraryEntryId() == null) req.setLibraryEntryId(libraryEntryId);
         return ResponseEntity.status(HttpStatus.CREATED)
                 .body(ApiResponse.success(vendorService.onboard(req)));
     }
@@ -94,6 +100,15 @@ public class VendorController {
     @Operation(summary = "Recalculate and update vendor risk score")
     public ResponseEntity<ApiResponse<RiskScoreResponse>> calculateRisk(
             @PathVariable Long vendorId) {
+        // Had no check: any signed-in user of the tenant — vendor users included —
+        // could re-score any vendor. Now the organisation's side only, holding the
+        // same permissions that may answer a vendor's own risk factors.
+        if (utilityService.getLoggedInDataContext().getVendorId() != null && !permissionGate.isPlatform()) {
+            throw new com.kashi.grc.common.exception.BusinessException("PERMISSION_DENIED",
+                    "Only the organisation can recalculate a vendor's risk.",
+                    HttpStatus.FORBIDDEN);
+        }
+        permissionGate.require("vendor.lifecycle", "vendor.edit");
         Long tenantId = utilityService.getLoggedInDataContext().getTenantId();
         Vendor vendor = vendorRepository.findByIdAndTenantIdAndIsDeletedFalse(vendorId, tenantId)
                 .orElseThrow(() -> new ResourceNotFoundException("Vendor", vendorId));
@@ -138,6 +153,11 @@ public class VendorController {
                 "totalRoles", roleIds.size())));
     }
 
+    /** Vendor fields the list can be filtered on by exact value. */
+    private static final List<String> LIST_FILTER_FIELDS = List.of(
+            "status", "criticality", "riskClassification", "dataAccessLevel", "industry",
+            "category", "dpaStatus", "businessOwnerId", "securityOwnerId", "tierId");
+
     // List Vendors
     @GetMapping("/v1/vendors")
     @Operation(summary = "List vendors — paginated, filterable, sortable")
@@ -157,16 +177,46 @@ public class VendorController {
         return ResponseEntity.ok(ApiResponse.success(dbRepository.findAll(
                 Vendor.class,
                 utilityService.getpageDetails(allParams),
-                (cb, root) -> List.of(
-                        cb.equal(root.get("tenantId"), scopeTenantId),
-                        cb.isFalse(root.get("isDeleted"))
-                ),
+                (cb, root) -> {
+                    List<jakarta.persistence.criteria.Predicate> where = new java.util.ArrayList<>(List.of(
+                            cb.equal(root.get("tenantId"), scopeTenantId),
+                            cb.isFalse(root.get("isDeleted"))));
+                    // The list's filters (?status=ACTIVE&criticality=HIGH…). getpageDetails
+                    // keeps only take/skip/search/sort, so these were never applied —
+                    // choosing a filter on the vendor list changed nothing.
+                    for (String field : LIST_FILTER_FIELDS) {
+                        String val = allParams.get(field);
+                        if (val == null || val.isBlank()) continue;
+                        if (field.endsWith("Id")) {
+                            try { where.add(cb.equal(root.get(field), Long.parseLong(val.trim()))); }
+                            catch (NumberFormatException ignored) { }
+                        } else {
+                            where.add(cb.equal(cb.upper(root.<String>get(field)), val.trim().toUpperCase()));
+                        }
+                    }
+                    // Shortcuts the overview's tiles link to.
+                    if ("true".equalsIgnoreCase(allParams.get("dpaOutstanding"))) {
+                        where.add(root.get("dpaStatus").in(com.kashi.grc.vendor.service.VendorDpa.OUTSTANDING));
+                    }
+                    if ("true".equalsIgnoreCase(allParams.get("ownerMissing"))) {
+                        where.add(cb.or(cb.isNull(root.get("businessOwnerId")), cb.isNull(root.get("securityOwnerId"))));
+                    }
+                    if (!allParams.containsKey("status") && "false".equalsIgnoreCase(allParams.get("includeArchived"))) {
+                        where.add(cb.notEqual(root.get("status"), "TERMINATED"));
+                    }
+                    return where;
+                },
                 (cb, root) -> Map.of(
                         "name",               root.get("name"),
                         "status",             root.get("status"),
                         "country",            root.get("country"),
                         "industry",           root.get("industry"),
-                        "riskclassification", root.get("riskClassification")
+                        "riskclassification", root.get("riskClassification"),
+                        "criticality",        root.get("criticality"),
+                        "category",           root.get("category"),
+                        "dpastatus",          root.get("dpaStatus"),
+                        "businessownerid",    root.get("businessOwnerId"),
+                        "securityownerid",    root.get("securityOwnerId")
                 ),
                 this::toVendorResponse
         )));
@@ -251,6 +301,8 @@ public class VendorController {
         set.accept("riskClassification", v::setRiskClassification);
         set.accept("criticality",        v::setCriticality);
         set.accept("dataAccessLevel",    v::setDataAccessLevel);
+        // Category, owners, DPA and trust centre — checked in one place.
+        profileService.apply(v, body);
 
         vendorRepository.save(v);
         log.info("[VENDOR-UPDATE] vendorId={} | fields={} | by={}",
@@ -299,6 +351,39 @@ public class VendorController {
      * somebody will be asked about later, and "who set this to SUSPENDED and
      * why" is not answerable from a status column alone.
      */
+    /**
+     * The latest status change of a vendor (who, when, from, to, why), for the
+     * banner on an offboarded or suspended vendor's page. The organisation's
+     * side only. Empty when the vendor has never changed status.
+     */
+    @GetMapping("/v1/vendors/{vendorId}/status-history")
+    @Operation(summary = "Status changes of a vendor, newest first (organisation side)")
+    public ResponseEntity<ApiResponse<List<Map<String, Object>>>> statusHistory(@PathVariable Long vendorId) {
+        var me = utilityService.getLoggedInDataContext();
+        if (me.getVendorId() != null && !permissionGate.isPlatform()) {
+            throw new com.kashi.grc.common.exception.BusinessException("PERMISSION_DENIED",
+                    "Only the organisation can see a vendor's status history.",
+                    HttpStatus.FORBIDDEN);
+        }
+        vendorRepository.findByIdAndTenantIdAndIsDeletedFalse(vendorId, me.getTenantId())
+                .orElseThrow(() -> new ResourceNotFoundException("Vendor", vendorId));
+        List<Map<String, Object>> out = new java.util.ArrayList<>();
+        for (var c : statusChangeRepository.findBySubjectTypeAndSubjectIdOrderByIdDesc(
+                com.kashi.grc.usermanagement.domain.AccountStatusChange.VENDOR, vendorId)) {
+            if (!me.getTenantId().equals(c.getTenantId())) continue;
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("fromStatus", c.getFromStatus());
+            m.put("toStatus", c.getToStatus());
+            m.put("reason", c.getReason());
+            m.put("at", c.getCreatedAt());
+            m.put("byName", c.getActorUserId() == null ? null
+                    : userRepository.findById(c.getActorUserId()).map(u -> u.getFullName()).orElse(null));
+            out.add(m);
+            if (out.size() >= 10) break;
+        }
+        return ResponseEntity.ok(ApiResponse.success(out));
+    }
+
     @PatchMapping("/v1/vendors/{vendorId}/status")
     @Transactional
     @Operation(summary = "Change vendor status — ACTIVE | SUSPENDED | TERMINATED | ONBOARDING")
@@ -316,12 +401,15 @@ public class VendorController {
         if (utilityService.getLoggedInDataContext().getVendorId() != null && !permissionGate.isPlatform()) {
             throw new com.kashi.grc.common.exception.BusinessException("PERMISSION_DENIED",
                     "Only the organisation can change a vendor's status.",
-                    org.springframework.http.HttpStatus.FORBIDDEN);
+                    HttpStatus.FORBIDDEN);
         }
         permissionGate.require(VENDOR_LIFECYCLE_PERMS);
 
         String target = body.get("status") == null ? null : body.get("status").trim().toUpperCase();
-        String reason = body.get("reason") == null ? "" : body.get("reason").trim();
+        // The screen's confirmation dialog sends what the person typed as "remarks";
+        // an API caller may send "reason". Either is the reason recorded.
+        String reason = body.get("reason") != null && !body.get("reason").isBlank() ? body.get("reason").trim()
+                : body.get("remarks") == null ? "" : body.get("remarks").trim();
 
         if (target == null || target.isEmpty()) {
             throw new com.kashi.grc.common.exception.BusinessException(
@@ -396,6 +484,7 @@ public class VendorController {
     }
 
     // Create Contract
+    @ResponseStatus(HttpStatus.CREATED)
     @PostMapping("/v1/vendors/{vendorId}/contracts")
     @Operation(summary = "Create a contract for a vendor")
     public ResponseEntity<ApiResponse<ContractResponse>> createContract(
@@ -537,7 +626,7 @@ public class VendorController {
         // fine.
         //
         // LinkedHashMap accepts nulls. Same keys, same order, no throw.
-        Map<String, Object> out = new java.util.LinkedHashMap<>();
+        Map<String, Object> out = new LinkedHashMap<>();
         out.put("workflowInstanceId", wfResponse.getId());
         out.put("currentStepId",      wfResponse.getCurrentStepId());
         return ResponseEntity.ok(ApiResponse.success(out));
@@ -593,7 +682,20 @@ public class VendorController {
                 .riskClassification(v.getRiskClassification()).criticality(v.getCriticality())
                 .dataAccessLevel(v.getDataAccessLevel()).currentRiskScore(v.getCurrentRiskScore())
                 .primaryContactEmail(v.getPrimaryContactEmail()).website(v.getWebsite())
+                .registrationNumber(v.getRegistrationNumber()).servicesProvided(v.getServicesProvided())
+                .tierId(v.getTierId())
+                .category(v.getCategory())
+                .businessOwnerId(v.getBusinessOwnerId()).businessOwnerName(profileService.nameOf(v.getBusinessOwnerId()))
+                .securityOwnerId(v.getSecurityOwnerId()).securityOwnerName(profileService.nameOf(v.getSecurityOwnerId()))
+                .dpaStatus(v.getDpaStatus()).dpaSignedOn(v.getDpaSignedOn())
+                .trustCenterUrl(v.getTrustCenterUrl())
+                .libraryEntryId(v.getLibraryEntryId())
                 .createdAt(v.getCreatedAt());
+        if (v.getLibraryEntryId() != null) {
+            Map<String, Object> net = libraryService.networkFor(v.getLibraryEntryId());
+            builder.onKashiGuard((Boolean) net.getOrDefault("onKashiGuard", Boolean.FALSE))
+                   .kashiGuardTrustUrl((String) net.get("kashiGuardTrustUrl"));
+        }
 
         // Attach active cycle's workflow info
 // In toVendorResponse() — add templateInstantiated flag

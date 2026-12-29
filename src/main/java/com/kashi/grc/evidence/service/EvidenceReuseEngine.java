@@ -8,6 +8,9 @@ import com.kashi.grc.evidence.domain.EvidenceLink;
 import com.kashi.grc.evidence.domain.EvidenceRecord;
 import com.kashi.grc.evidence.repository.EvidenceLinkRepository;
 import com.kashi.grc.evidence.repository.EvidenceRecordRepository;
+import com.kashi.grc.evidence.repository.EvidenceRequestRepository;
+import com.kashi.grc.evidence.domain.EvidenceRequest;
+import com.kashi.grc.audit.service.AuditPeriodService;
 import com.kashi.grc.notification.service.NotificationService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -49,6 +52,8 @@ public class EvidenceReuseEngine {
     private final AssessmentQuestionInstanceRepository assessmentQuestionRepo;
     private final List<EvidenceTagMatcher>             tagMatchers;
     private final NotificationService                  notificationService;
+    private final EvidenceRequestRepository            evidenceRequestRepository;
+    private final com.kashi.grc.ucf.repository.CommonControlMappingRepository commonControlMappingRepository;
     private final org.springframework.context.ApplicationEventPublisher eventPublisher;
 
     /**
@@ -97,6 +102,13 @@ public class EvidenceReuseEngine {
 
     private int propagateInternal(Long evidenceRecordId, boolean automatedPass) {
         EvidenceRecord record = evidenceRecordRepository.findById(evidenceRecordId).orElse(null);
+        // Hybrid collection: library documents fed by this check get a draft
+        // version — tag or no tag, so it is raised before the tag check below.
+        if (record != null && record.getCollectionType() == EvidenceRecord.CollectionType.AUTOMATED
+                && record.getIntegrationKey() != null) {
+            eventPublisher.publishEvent(new com.kashi.grc.evidence.event.AutomatedEvidenceRecordedEvent(
+                    record.getId(), record.getTenantId()));
+        }
         if (record == null || record.getControlTag() == null) {
             log.debug("[EVIDENCE-REUSE] No tag on record {} — skipping", evidenceRecordId);
             return 0;
@@ -117,6 +129,8 @@ public class EvidenceReuseEngine {
         // evidence validity window — without this, a 2024 pen-test report with a
         // null validUntil links into a 2027 audit as current evidence.
         Set<Long> eligibleEngagements = eligibleEngagements(tenantId, record);
+        boolean library = isLibraryVersion(record);
+        if (library) eligibleEngagements = withinTimeRule(record, eligibleEngagements);
 
         log.info("[EVIDENCE-REUSE] Propagating | recordId={} | tag={} | status={} | tenantId={} | eligibleEngagements={}",
                 evidenceRecordId, tag, linkStatus, tenantId, eligibleEngagements.size());
@@ -142,7 +156,10 @@ public class EvidenceReuseEngine {
         }
 
         // ── Assessment question instances ─────────────────────────────────────
-        for (Map<String, Object> match : assessmentQuestionRepo.findByTenantIdAndQuestionTagSnapshot(tenantId, tag)) {
+        // Library versions are the organisation's own documents; they never
+        // answer a vendor's questionnaire for it.
+        for (Map<String, Object> match : library ? List.<Map<String, Object>>of()
+                : assessmentQuestionRepo.findByTenantIdAndQuestionTagSnapshot(tenantId, tag)) {
             Long instanceId  = (Long) match.get("id");
             Long responderId = (Long) match.get("assignedUserId");
             if (createLink(record, "ASSESSMENT_QUESTION_INSTANCE", instanceId, tenantId, linkStatus)) {
@@ -371,11 +388,63 @@ public class EvidenceReuseEngine {
      * exception documented. Applies to propagation and to the backfill alike.
      */
     private static EvidenceLink.Status reuseStatus(EvidenceRecord record, EvidenceLink.Status requested) {
+        // Evidence-library versions are reviewed once per engagement: they
+        // arrive "From library" awaiting review, and the auditor accepts them
+        // one by one or all at once (POST /v1/evidence-requests/engagements/{id}/accept).
+        if (isLibraryVersion(record) && record.getCollectionType() != EvidenceRecord.CollectionType.AUTOMATED) {
+            return EvidenceLink.Status.PENDING_REVIEW;
+        }
         if (requested == EvidenceLink.Status.PENDING_REVIEW
                 && record.getCollectionType() != EvidenceRecord.CollectionType.AUTOMATED) {
             return EvidenceLink.Status.ACCEPTED;
         }
         return requested;
+    }
+
+    /**
+     * True when the target control's own framework clause is mapped to this
+     * common control as SUBSET_OF or INTERSECTS_WITH — the evidence answers
+     * part of the clause, not all of it. Only control instances carry a clause.
+     */
+    private boolean isPartialFor(String tag, String targetType, Long targetId) {
+        if (tag == null || !"AUDIT_CONTROL_INSTANCE".equals(targetType)) return false;
+        try {
+            com.kashi.grc.audit.domain.AuditControlInstance c = auditControlRepo.findById(targetId).orElse(null);
+            if (c == null || c.getControlCodeSnapshot() == null || c.getFrameworkRefSnapshot() == null) return false;
+            return commonControlMappingRepository.findByCommonControlCodeAndActiveTrue(tag).stream()
+                    .filter(m -> c.getFrameworkRefSnapshot().equalsIgnoreCase(m.getFrameworkRef()))
+                    .filter(m -> c.getControlCodeSnapshot().trim().equalsIgnoreCase(m.getCitation() == null ? "" : m.getCitation().trim()))
+                    .anyMatch(m -> m.getRelationship() != null
+                            && (m.getRelationship().name().equals("SUBSET_OF") || m.getRelationship().name().equals("INTERSECTS_WITH")));
+        } catch (Exception e) {
+            log.debug("[EVIDENCE-REUSE] Partial check skipped for {}:{} — {}", targetType, targetId, e.getMessage());
+            return false;
+        }
+    }
+
+    /** A version of an evidence-library request (EvidenceRequest). */
+    static boolean isLibraryVersion(EvidenceRecord record) {
+        return "EVIDENCE_REQUEST".equals(record.getSourceEntityType());
+    }
+
+    /**
+     * IN_AUDIT_PERIOD requests: a version reaches only engagements whose audit
+     * period contains its effective date. Engagements without a period, and
+     * ANY_TIME requests, are not narrowed.
+     */
+    private Set<Long> withinTimeRule(EvidenceRecord record, Set<Long> engagementIds) {
+        EvidenceRequest req = record.getSourceEntityId() == null ? null
+                : evidenceRequestRepository.findById(record.getSourceEntityId()).orElse(null);
+        if (req == null || req.getTimeRule() != EvidenceRequest.TimeRule.IN_AUDIT_PERIOD) return engagementIds;
+        LocalDateTime when = record.getValidFrom() != null ? record.getValidFrom() : record.getUploadedAt();
+        Set<Long> kept = new HashSet<>();
+        for (Long id : engagementIds) {
+            AuditEngagement e = auditEngagementRepo.findById(id).orElse(null);
+            if (e == null) continue;
+            AuditPeriodService.Position p = AuditPeriodService.position(e, when == null ? null : when.toLocalDate());
+            if (p == AuditPeriodService.Position.IN_PERIOD || p == AuditPeriodService.Position.NO_PERIOD) kept.add(id);
+        }
+        return kept;
     }
 
     private boolean createLink(EvidenceRecord record, String targetType, Long targetId,
@@ -385,8 +454,14 @@ public class EvidenceReuseEngine {
                 record.getId(), targetType, targetId)) {
             return false;
         }
+        // Partial: the target's clause is only partly covered by the evidence's
+        // common control. Needs review, even where reuse is otherwise accepted.
+        boolean partial = record.getCollectionType() != EvidenceRecord.CollectionType.AUTOMATED
+                && isPartialFor(record.getControlTag(), targetType, targetId);
+        if (partial) status = EvidenceLink.Status.PENDING_REVIEW;
         try {
             evidenceLinkRepository.save(EvidenceLink.builder()
+                    .partialMatch(partial ? Boolean.TRUE : null)
                     .evidenceRecordId(record.getId())
                     .targetEntityType(targetType)
                     .targetEntityId(targetId)

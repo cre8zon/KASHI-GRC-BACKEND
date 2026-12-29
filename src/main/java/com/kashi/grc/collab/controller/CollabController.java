@@ -62,6 +62,7 @@ public class CollabController {
         return ResponseEntity.ok(ApiResponse.success(service.creationOptions()));
     }
 
+    @org.springframework.web.bind.annotation.ResponseStatus(HttpStatus.CREATED)
     @PostMapping("/workspaces")
     @Operation(summary = "Create a workspace (with an admitted firm, or internal)")
     public ResponseEntity<ApiResponse<Map<String, Object>>> create(@RequestBody Map<String, Object> body) {

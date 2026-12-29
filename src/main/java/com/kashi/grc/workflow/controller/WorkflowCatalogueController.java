@@ -54,6 +54,7 @@ public class WorkflowCatalogueController {
         return ResponseEntity.ok(ApiResponse.success(catalogueService.demo(id)));
     }
 
+    @ResponseStatus(HttpStatus.CREATED)
     @PostMapping("/requests")
     @Operation(summary = "Request a custom workflow — lands in the platform Enquiries inbox")
     public ResponseEntity<ApiResponse<Map<String, Object>>> request(@RequestBody Map<String, Object> body) {

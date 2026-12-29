@@ -50,7 +50,7 @@ public class AuditInstanceController {
     private final UtilityService                            utilityService;
     // Test results and policy reviews: the one shared implementation.
     private final com.kashi.grc.audit.service.AuditFieldworkService fieldworkService;
-    private final com.kashi.grc.audit.repository.AuditEngagementRepository engagementRepo;
+    private final AuditEngagementRepository engagementRepo;
     private final com.kashi.grc.evidence.repository.EvidenceLinkRepository evidenceLinkRepo;
     private final com.kashi.grc.audit.service.AuditObligationService obligationService;
     // The one implementation of "record a control-level result" — counters,
@@ -137,7 +137,7 @@ public class AuditInstanceController {
         // Evidence badge data. entityIdsWithAnyLink is the existing batch lookup
         // (any status, any collection type), so this stays at two queries no
         // matter how many tests are mapped - no N+1 reintroduced.
-        java.util.Set<Long> testsWithEvidence =
+        Set<Long> testsWithEvidence =
                 evidenceLinkRepo.entityIdsWithAnyLink("AUDIT_TEST_INSTANCE", testInstanceIds);
         boolean controlHasEvidence = !evidenceLinkRepo
                 .entityIdsWithAnyLink("AUDIT_CONTROL_INSTANCE", List.of(id)).isEmpty();
@@ -347,6 +347,7 @@ public class AuditInstanceController {
      * live item then lets the delegate act on this one control — nothing else —
      * until they finish it or the delegator revokes it.
      */
+    @ResponseStatus(org.springframework.http.HttpStatus.CREATED)
     @PostMapping("/v1/audit/control-instances/{id}/delegate")
     @Operation(summary = "Delegate a control instance to a colleague (raises a per-control action item)")
     public ResponseEntity<ApiResponse<com.kashi.grc.actionitem.dto.ActionItemResponse>> delegateControl(
@@ -357,6 +358,7 @@ public class AuditInstanceController {
     }
 
     /** Delegate one test instance (auditor side). Same body; side is ignored or AUDITOR. */
+    @ResponseStatus(org.springframework.http.HttpStatus.CREATED)
     @PostMapping("/v1/audit/test-instances/{id}/delegate")
     @Operation(summary = "Delegate a test instance to a colleague auditor")
     public ResponseEntity<ApiResponse<com.kashi.grc.actionitem.dto.ActionItemResponse>> delegateTest(
@@ -367,6 +369,7 @@ public class AuditInstanceController {
     }
 
     /** Delegate one policy-instance review (auditor side). */
+    @ResponseStatus(org.springframework.http.HttpStatus.CREATED)
     @PostMapping("/v1/audit/policy-instances/{id}/delegate")
     @Operation(summary = "Delegate a policy instance review to a colleague auditor")
     public ResponseEntity<ApiResponse<com.kashi.grc.actionitem.dto.ActionItemResponse>> delegatePolicy(
@@ -452,6 +455,9 @@ public class AuditInstanceController {
         result.put("automationTypeSnapshot",  test.getAutomationTypeSnapshot());
         result.put("automationKeySnapshot",   test.getAutomationKeySnapshot());
         result.put("frequencySnapshot",       test.getFrequencySnapshot());
+        result.put("reviewedBy",              test.getReviewedBy());
+        result.put("reviewedAt",              test.getReviewedAt());
+        result.put("reviewNotes",             test.getReviewNotes());
         result.put("testResult",              test.getTestResult());
         result.put("runAt",                   test.getRunAt());
         result.put("runByUserId",             test.getRunByUserId());
@@ -699,7 +705,7 @@ public class AuditInstanceController {
         var ctxUser = utilityService.getLoggedInDataContext();
         var ctrlInst = controlRepo.findById(controlId)
                 .orElseThrow(() -> new ResourceNotFoundException("AuditControlInstance", controlId));
-        if (!java.util.Objects.equals(ctrlInst.getTenantId(), ctxUser.getTenantId())) {
+        if (!Objects.equals(ctrlInst.getTenantId(), ctxUser.getTenantId())) {
             throw new com.kashi.grc.common.exception.BusinessException("CONTROL_ACCESS_DENIED",
                     "You can only modify controls belonging to your organisation",
                     org.springframework.http.HttpStatus.FORBIDDEN);
@@ -712,7 +718,7 @@ public class AuditInstanceController {
         // may act on this control auditor-side.
         var contribPolicy = policyRepo.findById(id)
                 .orElseThrow(() -> new ResourceNotFoundException("AuditPolicyInstance", id));
-        if (!java.util.Objects.equals(contribPolicy.getEngagementId(), ctrlInst.getEngagementId())) {
+        if (!Objects.equals(contribPolicy.getEngagementId(), ctrlInst.getEngagementId())) {
             throw new ResourceNotFoundException("PolicyControlMapping", id);
         }
         if (!controlAccessGuard.canActOnPolicy(contribPolicy, ctxUser.getId())
@@ -830,7 +836,7 @@ public class AuditInstanceController {
                     "Vendor accounts do not have access to audit engagements",
                     org.springframework.http.HttpStatus.FORBIDDEN);
         }
-        java.util.Set<Long> visible = com.kashi.grc.common.config.multitenancy.AccessScope.engagementIds();
+        Set<Long> visible = com.kashi.grc.common.config.multitenancy.AccessScope.engagementIds();
         if (visible == null) return items;
         return items.stream().filter(i -> visible.contains(engagementOf.apply(i))).toList();
     }
@@ -868,6 +874,15 @@ public class AuditInstanceController {
                 // requireCanRecordResult — same answer.
                 "audit:finding:create",             auditorSide));
         m.put("engagementId",             c.getEngagementId());
+        m.put("reviewedBy",               c.getReviewedBy());
+        m.put("reviewedAt",               c.getReviewedAt());
+        m.put("reviewNotes",              c.getReviewNotes());
+        m.put("designResult",             c.getDesignResult() == null ? null : c.getDesignResult().name());
+        m.put("operatingResult",          c.getOperatingResult() == null ? null : c.getOperatingResult().name());
+        m.put("driftDetectedAt",          c.getDriftDetectedAt());
+        m.put("driftNote",                c.getDriftNote());
+        m.put("driftAcknowledgedAt",      c.getDriftAcknowledgedAt());
+        m.put("driftAckNote",             c.getDriftAckNote());
         // Breadcrumb support
         if (c.getEngagementId() != null) {
             engagementRepo.findById(c.getEngagementId()).ifPresent(eng -> {
@@ -897,6 +912,8 @@ public class AuditInstanceController {
         m.put("evidenceGapReason",        c.getEvidenceGapReason());
         m.put("evidenceGapAt",            c.getEvidenceGapAt());
         m.put("notTestedReason",          c.getNotTestedReason());
+        m.put("resultSetManually",        c.isResultSetManually());
+        m.put("conclusionOverrideReason", c.getConclusionOverrideReason());
         m.put("notTestedAt",              c.getNotTestedAt());
         m.put("testConcluded",            c.isTestConcluded());
         // "Ask to resubmit" — the evidence side (who may delegate the evidence)

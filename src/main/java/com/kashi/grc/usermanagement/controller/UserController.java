@@ -65,6 +65,7 @@ public class UserController {
     private final com.kashi.grc.usermanagement.repository.UserRepository userRepository;
 
     // ── CREATE ────────────────────────────────────────────────────
+    @ResponseStatus(HttpStatus.CREATED)
     @PostMapping
     @Operation(summary = "Provision a new user")
     public ResponseEntity<ApiResponse<UserResponse>> createUser(

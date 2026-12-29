@@ -35,6 +35,7 @@ public class EmailTemplateController {
     private final UtilityService          utilityService;
 
     // ── Create ────────────────────────────────────────────────────
+    @ResponseStatus(HttpStatus.CREATED)
     @PostMapping
     @Operation(summary = "Create a new email template")
     public ResponseEntity<ApiResponse<TemplateResponse>> create(

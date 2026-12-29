@@ -71,20 +71,60 @@ public class PermissionGate {
     /** Cross-tenant administration, e.g. creating a user inside another org. */
     public static final String MANAGE_TENANTS = "system:manageTenants";
 
+    // Lazy: WorkflowAccessService and UtilityService sit above most of the
+    // services that call this gate, so a direct dependency would risk a cycle.
+    @org.springframework.beans.factory.annotation.Autowired
+    private org.springframework.beans.factory.ObjectProvider<com.kashi.grc.workflow.service.WorkflowAccessService> workflowAccess;
+    @org.springframework.beans.factory.annotation.Autowired
+    private org.springframework.beans.factory.ObjectProvider<com.kashi.grc.common.util.UtilityService> utility;
+
     // ── Reading the caller ───────────────────────────────────────────────────
 
     private static Authentication auth() {
         return SecurityContextHolder.getContext().getAuthentication();
     }
 
-    /** True when the caller holds this exact authority. */
+    /**
+     * True when the caller holds this exact authority.
+     *
+     * ── PERMISSION CODES: THE SAME ANSWER THE UI GETS ───────────────────────
+     * The token's authorities come from role_permissions only. The Roles &
+     * Permissions screen writes permission_grants (granted adds, granted=false
+     * denies), and user_permission_overrides sit on top — the UI and workflow
+     * engine read all three via WorkflowAccessService.resolvePermissions. So a
+     * grant made in the screen showed the button and then got 403 here, and a
+     * DENY made in the screen hid the button while a direct API call still
+     * went through. Permission codes are now answered from that same resolved
+     * set (cached per request and per user), so a deny really denies.
+     *
+     * SIDE_* and ROLE_* are structural and still come from the token.
+     * If the resolved set cannot be read (no user in context), the token's
+     * authorities are used, exactly as before.
+     */
     public boolean has(String authority) {
         Authentication a = auth();
         if (a == null || authority == null) return false;
+        if (!authority.startsWith("SIDE_") && !authority.startsWith("ROLE_")) {
+            java.util.List<String> effective = effectivePermissions();
+            if (effective != null) return effective.contains(authority);
+        }
         return a.getAuthorities().stream()
                 .map(GrantedAuthority::getAuthority)
                 .filter(Objects::nonNull)
                 .anyMatch(authority::equals);
+    }
+
+    /** role_permissions ∪ permission_grants ∪ user overrides, or null when it cannot be resolved. */
+    private java.util.List<String> effectivePermissions() {
+        try {
+            var wf = workflowAccess == null ? null : workflowAccess.getIfAvailable();
+            var ut = utility == null ? null : utility.getIfAvailable();
+            if (wf == null || ut == null) return null;
+            return wf.resolvePermissions(ut.getLoggedInDataContext());
+        } catch (RuntimeException e) {
+            log.debug("[PERM] Effective permissions unavailable, using token authorities — {}", e.toString());
+            return null;
+        }
     }
 
     /** True when the caller holds at least one of these. */

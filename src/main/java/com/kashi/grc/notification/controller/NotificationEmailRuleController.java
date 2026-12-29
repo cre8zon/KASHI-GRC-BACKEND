@@ -46,6 +46,7 @@ public class NotificationEmailRuleController {
         return ResponseEntity.ok(ApiResponse.success(rules));
     }
 
+    @ResponseStatus(HttpStatus.CREATED)
     @PostMapping
     @Operation(summary = "Create a rule (template mapping or suppression)")
     public ResponseEntity<ApiResponse<NotificationEmailRule>> create(

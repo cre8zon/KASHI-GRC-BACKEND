@@ -33,6 +33,7 @@ public class CommentController {
      * POST /v1/comments
      * Add a comment to any entity (task, assessment, question).
      */
+    @ResponseStatus(HttpStatus.CREATED)
     @PostMapping("/v1/comments")
     @Operation(summary = "Add a comment to a task, assessment, or question")
     public ResponseEntity<ApiResponse<CommentResponse>> addComment(

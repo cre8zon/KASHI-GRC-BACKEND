@@ -58,10 +58,9 @@ public class GuardRuleController {
     @Operation(summary = "List all guard rules visible to this tenant (global + own)")
     public ResponseEntity<ApiResponse<List<GuardRuleResponse>>> list() {
         User user = utilityService.getLoggedInDataContext();
-        List<GuardRule> rules = guardRuleRepository.findAll().stream()
-                .filter(r -> r.getTenantId() == null
-                        || r.getTenantId().equals(user.getTenantId()))
-                .toList();
+        // Filtered in the database, then mapped with two batch lookups instead of
+        // two queries per rule (test report F-04: this endpoint took ~5.9 s).
+        List<GuardRule> rules = guardRuleRepository.findVisibleToTenant(user.getTenantId());
         return ResponseEntity.ok(ApiResponse.success(toResponseList(rules)));
     }
 
@@ -84,6 +83,7 @@ public class GuardRuleController {
 
     @org.springframework.security.access.prepost.PreAuthorize(
             "hasAnyAuthority('platform:kashiguard:manage','system:write')")
+    @ResponseStatus(HttpStatus.CREATED)
     @PostMapping("/v1/guard/rules")
     @Operation(summary = "Create a guard rule for a question tag")
     public ResponseEntity<ApiResponse<GuardRuleResponse>> create(
@@ -188,19 +188,35 @@ public class GuardRuleController {
         if (rule.getTenantId() == null && user.getTenantId() != null) {
             throw new BusinessException("FORBIDDEN",
                     "Global rules can only be managed by platform administrators",
-                    org.springframework.http.HttpStatus.FORBIDDEN);
+                    HttpStatus.FORBIDDEN);
         }
         if (rule.getTenantId() != null
                 && !rule.getTenantId().equals(user.getTenantId())) {
             throw new BusinessException("FORBIDDEN",
                     "You do not have permission to manage this rule",
-                    org.springframework.http.HttpStatus.FORBIDDEN);
+                    HttpStatus.FORBIDDEN);
         }
         return rule;
     }
 
+    /** Batch version: one grouped count and one blueprint lookup for the whole list. */
     private List<GuardRuleResponse> toResponseList(List<GuardRule> rules) {
-        return rules.stream().map(this::toResponse).toList();
+        if (rules.isEmpty()) return List.of();
+        java.util.Set<String> tags = new java.util.HashSet<>();
+        java.util.Set<String> codes = new java.util.HashSet<>();
+        for (GuardRule r : rules) {
+            if (r.getQuestionTag() != null) tags.add(r.getQuestionTag());
+            if (r.getBlueprintCode() != null) codes.add(r.getBlueprintCode());
+        }
+        java.util.Map<String, Long> counts = guardRuleRepository.countQuestionsByTag(tags);
+        java.util.Map<String, String> titles = new java.util.HashMap<>();
+        if (!codes.isEmpty()) {
+            blueprintRepository.findByBlueprintCodeIn(codes)
+                    .forEach(b -> titles.putIfAbsent(b.getBlueprintCode(), b.getTitleTemplate()));
+        }
+        return rules.stream()
+                .map(r -> toResponse(r, counts.getOrDefault(r.getQuestionTag(), 0L).intValue(), titles.get(r.getBlueprintCode())))
+                .toList();
     }
 
     private GuardRuleResponse toResponse(GuardRule rule) {
@@ -215,6 +231,10 @@ public class GuardRuleController {
                     .map(ActionItemBlueprint::getTitleTemplate)
                     .orElse(null);
         } catch (Exception ignored) {}
+        return toResponse(rule, questionCount, blueprintTitle);
+    }
+
+    private GuardRuleResponse toResponse(GuardRule rule, int questionCount, String blueprintTitle) {
 
         return GuardRuleResponse.builder()
                 .id(rule.getId())

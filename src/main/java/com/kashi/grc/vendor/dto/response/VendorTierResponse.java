@@ -14,5 +14,7 @@ public class VendorTierResponse {
     private boolean requiresSoc2;
     private boolean requiresIso27001;
     private String description;
+    private Long workflowId;
+    private String workflowName;
     private LocalDateTime createdAt;
 }

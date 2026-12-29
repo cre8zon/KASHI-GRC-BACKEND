@@ -56,6 +56,7 @@ public class AssessmentIssueController {
      * audit endpoint already answers 201 for the same reason; answering 200
      * here would make two escalation endpoints disagree about the same act.
      */
+    @ResponseStatus(HttpStatus.CREATED)
     @PostMapping("/{assessmentId}/action-items/{actionItemId}/escalate-to-issue")
     @PreAuthorize("hasAuthority('assessment.remediation.escalate')")
     @Operation(summary = "Escalate a remediation request to an Issue and start its workflow")

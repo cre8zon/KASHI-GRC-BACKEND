@@ -46,7 +46,7 @@ public class EvidenceLinkRepositoryImpl implements EvidenceLinkRepositoryCustom 
     }
 
     @Override
-    public java.util.Set<Long> entityIdsWithAnyLink(String entityType, java.util.List<Long> entityIds) {
+    public java.util.Set<Long> entityIdsWithAnyLink(String entityType, List<Long> entityIds) {
         if (entityIds == null || entityIds.isEmpty()) return new java.util.HashSet<>();
         CriteriaBuilder cb = em.getCriteriaBuilder();
         CriteriaQuery<Long> cq = cb.createQuery(Long.class);
@@ -60,7 +60,7 @@ public class EvidenceLinkRepositoryImpl implements EvidenceLinkRepositoryCustom 
     }
 
     @Override
-    public java.util.Set<Long> entityIdsWithLiveLink(String entityType, java.util.List<Long> entityIds) {
+    public java.util.Set<Long> entityIdsWithLiveLink(String entityType, List<Long> entityIds) {
         if (entityIds == null || entityIds.isEmpty()) return new java.util.HashSet<>();
         CriteriaBuilder cb = em.getCriteriaBuilder();
         CriteriaQuery<Long> cq = cb.createQuery(Long.class);
@@ -70,7 +70,9 @@ public class EvidenceLinkRepositoryImpl implements EvidenceLinkRepositoryCustom 
                 l.get("targetEntityId").in(entityIds),
                 l.get("status").in(EvidenceLink.Status.PENDING_REVIEW,
                         EvidenceLink.Status.ACCEPTED,
-                        EvidenceLink.Status.AUTOMATION_VERIFIED)
+                        EvidenceLink.Status.AUTOMATION_VERIFIED),
+                // A partial link never counts as evidence on its own.
+                cb.or(cb.isNull(l.get("partialMatch")), cb.isFalse(l.get("partialMatch")))
         );
         return new java.util.HashSet<>(em.createQuery(cq).getResultList());
     }

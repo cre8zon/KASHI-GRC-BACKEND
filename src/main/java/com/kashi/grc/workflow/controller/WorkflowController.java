@@ -57,6 +57,7 @@ public class WorkflowController {
     private final com.kashi.grc.audit.service.AuditReferenceListCacheService auditReferenceListCacheService;
 
     // ── CREATE ────────────────────────────────────────────────────
+    @ResponseStatus(HttpStatus.CREATED)
     @PostMapping
     @Operation(summary = "Platform Admin: create a global workflow blueprint with steps")
     public ResponseEntity<ApiResponse<WorkflowResponse>> create(@Valid @RequestBody WorkflowCreateRequest req) {
@@ -86,6 +87,7 @@ public class WorkflowController {
     }
 
     // ── VERSION ───────────────────────────────────────────────────
+    @ResponseStatus(HttpStatus.CREATED)
     @PostMapping("/{id}/version")
     @Operation(summary = "Platform Admin: clone blueprint as new version — starts inactive")
     public ResponseEntity<ApiResponse<WorkflowResponse>> createVersion(@PathVariable Long id) {

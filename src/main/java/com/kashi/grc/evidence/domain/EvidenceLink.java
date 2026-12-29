@@ -78,6 +78,16 @@ public class EvidenceLink extends TenantAwareEntity {
     @Column(name = "matched_tag_snapshot", length = 80)
     private String matchedTagSnapshot;
 
+    /**
+     * The evidence covers only part of the target's requirement: the target
+     * control's framework clause is mapped to the evidence's common control as
+     * SUBSET_OF or INTERSECTS_WITH. A partial link is shown as Partial, always
+     * needs review, and never satisfies the evidence gate on its own.
+     * NULL on every link created before this existed — read as "not partial".
+     */
+    @Column(name = "partial_match")
+    private Boolean partialMatch;
+
     @Column(name = "linked_at", nullable = false)
     @Builder.Default
     private LocalDateTime linkedAt = LocalDateTime.now();

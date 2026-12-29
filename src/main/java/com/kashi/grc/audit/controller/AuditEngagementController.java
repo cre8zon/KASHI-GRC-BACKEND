@@ -96,6 +96,7 @@ public class AuditEngagementController {
     private final AuditProjectTemplateRepository        projectTemplateRepository;
     private final AuditProjectInstanceRepository        projectInstanceRepository;
     private final AuditEngagementRepository             engagementRepository;
+    private final com.kashi.grc.audit.service.AuditTestRunService testRunService;
     private final com.kashi.grc.audit.service.AuditScopeService auditScopeService;
     private final com.kashi.grc.usermanagement.repository.UserTenantMembershipRepository membershipRepository;
     private final AuditSectionInstanceRepository        sectionInstanceRepository;
@@ -116,11 +117,13 @@ public class AuditEngagementController {
     private final com.kashi.grc.workflow.repository.WorkflowRepository workflowRepository;
     private final AuditProjectTenantAccessRepository projectTenantAccessRepository;
     private final com.kashi.grc.workflow.service.WorkflowAccessService workflowAccessService;
+    private final com.kashi.grc.common.security.PermissionGate permissionGate;
 
     // ══════════════════════════════════════════════════════════════════════════
     // PROJECTS — org-scoped creation, global + own visibility
     // ══════════════════════════════════════════════════════════════════════════
 
+    @ResponseStatus(HttpStatus.CREATED)
     @PostMapping("/projects")
     @Operation(summary = "Create an org-scoped audit project — tenantId = caller's tenant")
     public ResponseEntity<ApiResponse<Map<String, Object>>> createProject(
@@ -325,7 +328,9 @@ public class AuditEngagementController {
         AuditProject project = projectRepository.findById(projectId)
                 .orElseThrow(() -> new ResourceNotFoundException("AuditProject", projectId));
         requireOwnedProject(project);
-        AuditProject.Visibility vis = AuditProject.Visibility.valueOf(body.get("visibility").toUpperCase());
+        // Missing or unknown visibility was a 500 (test report F-02); now 422.
+        AuditProject.Visibility vis = com.kashi.grc.common.util.RequestBodies.requireEnum(
+                body == null ? null : body.get("visibility"), AuditProject.Visibility.class, "visibility");
         project.setVisibility(vis);
         projectRepository.save(project);
         log.info("[AUDIT-PROJECT] Visibility set | id={} | visibility={}", projectId, vis);
@@ -336,6 +341,11 @@ public class AuditEngagementController {
     @Operation(summary = "List tenants with SPECIFIC access to this project")
     public ResponseEntity<ApiResponse<List<Map<String, Object>>>> listTenantAccess(
             @PathVariable Long projectId) {
+        // Was unguarded: any tenant could list which tenants hold access to any
+        // project. Same ownership rule as changing it.
+        AuditProject owned = projectRepository.findById(projectId)
+                .orElseThrow(() -> new ResourceNotFoundException("AuditProject", projectId));
+        requireOwnedProject(owned);
         return ResponseEntity.ok(ApiResponse.success(
                 projectTenantAccessRepository.findByProjectId(projectId).stream()
                         .map(a -> {
@@ -746,6 +756,7 @@ public class AuditEngagementController {
     // (see AuditProjectEngagementItemRegistrar).
     // ─────────────────────────────────────────────────────────────────────────
 
+    @ResponseStatus(HttpStatus.CREATED)
     @PostMapping("/project-instances")
     @Operation(summary = "Create a project instance from a library AuditProject — cascades engagements and starts workflow 16 for the whole programme")
     public ResponseEntity<ApiResponse<Map<String, Object>>> createProjectInstance(
@@ -784,6 +795,18 @@ public class AuditEngagementController {
         Long instanceOwnerId = Long.parseLong(body.get("ownerId").toString());
         java.time.LocalDate instancePlannedStart = java.time.LocalDate.parse(body.get("plannedStart").toString());
         java.time.LocalDate instancePlannedEnd   = java.time.LocalDate.parse(body.get("plannedEnd").toString());
+
+        // Audit period (optional) — applied to every engagement of this run, so
+        // all of a programme's engagements test the same period. Validated here,
+        // before any write, with the same rule as a single engagement.
+        AuditEngagement.AuditKind runAuditKind = blank(body.get("auditKind")) ? null
+                : AuditEngagement.AuditKind.valueOf(body.get("auditKind").toString().trim().toUpperCase());
+        java.time.LocalDate runPeriodStart = blank(body.get("periodStart")) ? null
+                : java.time.LocalDate.parse(body.get("periodStart").toString().substring(0, 10));
+        java.time.LocalDate runPeriodEnd = blank(body.get("periodEnd")) ? null
+                : java.time.LocalDate.parse(body.get("periodEnd").toString().substring(0, 10));
+        if (runAuditKind == AuditEngagement.AuditKind.POINT_IN_TIME) runPeriodStart = null;
+        AuditEngagementService.validatePeriod(runAuditKind, runPeriodStart, runPeriodEnd);
 
         // ── VALIDATE ALL INPUTS BEFORE ANY DB WRITES ─────────────────────────
         // Critical: validate workflow + templates BEFORE saving the instance row,
@@ -858,6 +881,9 @@ public class AuditEngagementController {
             engReq.setOwnerId(instanceOwnerId);
             engReq.setPlannedStart(instancePlannedStart);
             engReq.setPlannedEnd(instancePlannedEnd);
+            engReq.setAuditKind(runAuditKind);
+            engReq.setPeriodStart(runPeriodStart);
+            engReq.setPeriodEnd(runPeriodEnd);
 
             AuditEngagementResponse engagement = service.create(engReq, ctx.getId(), tenantId, false);
 
@@ -1036,10 +1062,15 @@ public class AuditEngagementController {
         boolean isSystem = utilityService.isSystemUser();
         var ctx          = utilityService.getLoggedInDataContext();
 
-        projectRepository.findById(projectId)
+        // Test report F-03: a vendor user got 200 here. Changing a programme's
+        // plan is programme management, so it needs the permission the
+        // "New project" action is gated on, and the programme must be the
+        // caller's own (a global catalogue programme is shared by every org).
+        permissionGate.require("audit:project:create", "AUDIT_CREATE");
+        requireOwnedProject(projectRepository.findById(projectId)
                 .filter(p -> isSystem || p.getTenantId() == null
                         || p.getTenantId().equals(ctx.getTenantId()))
-                .orElseThrow(() -> new ResourceNotFoundException("AuditProject", projectId));
+                .orElseThrow(() -> new ResourceNotFoundException("AuditProject", projectId)));
 
         AuditTemplate template = templateRepository.findById(templateId)
                 .orElseThrow(() -> new ResourceNotFoundException("AuditTemplate", templateId));
@@ -1084,10 +1115,11 @@ public class AuditEngagementController {
         boolean isSystem = utilityService.isSystemUser();
         var ctx          = utilityService.getLoggedInDataContext();
 
-        projectRepository.findById(projectId)
+        permissionGate.require("audit:project:create", "AUDIT_CREATE");
+        requireOwnedProject(projectRepository.findById(projectId)
                 .filter(p -> isSystem || p.getTenantId() == null
                         || p.getTenantId().equals(ctx.getTenantId()))
-                .orElseThrow(() -> new ResourceNotFoundException("AuditProject", projectId));
+                .orElseThrow(() -> new ResourceNotFoundException("AuditProject", projectId)));
 
         AuditProjectTemplate pt = projectTemplateRepository
                 .findByProjectIdAndTemplateId(projectId, templateId)
@@ -1106,6 +1138,7 @@ public class AuditEngagementController {
                 Map.of("projectId", projectId, "templateId", templateId, "removed", true)));
     }
 
+    @ResponseStatus(HttpStatus.CREATED)
     @PostMapping("/projects/{projectId}/templates/{templateId}/start")
     @Operation(summary = "Start engagement from a planned template — snapshots project + template into isolated instances")
     public ResponseEntity<ApiResponse<AuditEngagementResponse>> startEngagementFromPlan(
@@ -1116,6 +1149,8 @@ public class AuditEngagementController {
         boolean isSystem = utilityService.isSystemUser();
         var ctx          = utilityService.getLoggedInDataContext();
 
+        // Starting a plan creates an engagement — same permission as creating one.
+        permissionGate.require("audit:engagement:create", "AUDIT_CREATE");
         projectRepository.findById(projectId)
                 .filter(p -> isSystem || p.getTenantId() == null
                         || p.getTenantId().equals(ctx.getTenantId()))
@@ -1153,10 +1188,14 @@ public class AuditEngagementController {
     // ENGAGEMENTS
     // ══════════════════════════════════════════════════════════════════════════
 
+    @ResponseStatus(HttpStatus.CREATED)
     @PostMapping("/engagements")
     @Operation(summary = "Create engagement directly — use /projects/{id}/templates/{id}/start for planned flow")
     public ResponseEntity<ApiResponse<AuditEngagementResponse>> createEngagement(
             @Valid @RequestBody AuditEngagementRequest req) {
+        // Same gate as starting a planned template — the two routes create the
+        // same thing, and this one had no check at all.
+        permissionGate.require("audit:engagement:create", "AUDIT_CREATE");
         var ctx = utilityService.getLoggedInDataContext();
         return ResponseEntity.status(HttpStatus.CREATED)
                 .body(ApiResponse.success(service.create(req, ctx.getId(), ctx.getTenantId())));
@@ -1315,6 +1354,26 @@ public class AuditEngagementController {
         if (fields.containsKey("plannedEnd"))
             e.setPlannedEnd(fields.get("plannedEnd") != null
                     ? java.time.LocalDate.parse(fields.get("plannedEnd").toString()).atStartOfDay() : null);
+        // Audit period: applied together and validated against each other, so a
+        // half-edit (kind PERIOD with no end) is refused instead of saved.
+        if (fields.containsKey("auditKind") || fields.containsKey("periodStart") || fields.containsKey("periodEnd")) {
+            if (e.getStatus() == AuditEngagement.Status.FINAL_REPORT || e.getStatus() == AuditEngagement.Status.CLOSED)
+                throw new BusinessException("AUDIT_PERIOD_LOCKED",
+                        "The audit period cannot change once the final report stage has started.");
+            if (fields.containsKey("auditKind"))
+                e.setAuditKind(blank(fields.get("auditKind")) ? null
+                        : AuditEngagement.AuditKind.valueOf(fields.get("auditKind").toString().trim().toUpperCase()));
+            if (fields.containsKey("periodStart"))
+                e.setPeriodStart(blank(fields.get("periodStart")) ? null : java.time.LocalDate.parse(fields.get("periodStart").toString().substring(0, 10)));
+            if (fields.containsKey("periodEnd"))
+                e.setPeriodEnd(blank(fields.get("periodEnd")) ? null : java.time.LocalDate.parse(fields.get("periodEnd").toString().substring(0, 10)));
+            AuditEngagementService.validatePeriod(e.getAuditKind(), e.getPeriodStart(), e.getPeriodEnd());
+        }
+        // Round 4: require reviewer sign-off before the draft report.
+        if (fields.containsKey("reviewSignoffRequired")) {
+            Object v = fields.get("reviewSignoffRequired");
+            e.setReviewSignoffRequired(v != null && Boolean.parseBoolean(String.valueOf(v)) ? Boolean.TRUE : null);
+        }
 
         engagementRepository.save(e);
         log.info("[AUDIT-ENG] Patched | id={} | fields={}", id, fields.keySet());
@@ -1377,6 +1436,11 @@ public class AuditEngagementController {
         result.put("ownerId",            e.getOwnerId());
         result.put("plannedStart",       e.getPlannedStart());
         result.put("plannedEnd",         e.getPlannedEnd());
+        // Audit period — what the evidence has to cover (EngagementPeriodCard).
+        result.put("auditKind",          e.getAuditKind() == null ? null : e.getAuditKind().name());
+        result.put("periodStart",        e.getPeriodStart());
+        result.put("periodEnd",          e.getPeriodEnd());
+        result.put("reviewSignoffRequired", Boolean.TRUE.equals(e.getReviewSignoffRequired()));
         result.put("actualStart",        e.getActualStart());
         result.put("completedAt",        e.getCompletedAt());
         result.put("totalControls",      e.getTotalControls());
@@ -2080,6 +2144,16 @@ public class AuditEngagementController {
                     "Engagement must be in EVIDENCE_REVIEW to draft report. Current: " + e.getStatus(),
                     HttpStatus.UNPROCESSABLE_ENTITY);
         }
+        // Round 4: with reviewer sign-off required, every concluded control and
+        // test needs a reviewer before the report is drafted.
+        if (Boolean.TRUE.equals(e.getReviewSignoffRequired())) {
+            Map<String, Object> pending = testRunService.pendingReview(id);
+            long c = ((Number) pending.get("controls")).longValue(), t = ((Number) pending.get("tests")).longValue();
+            if (c + t > 0)
+                throw new BusinessException("REVIEW_SIGNOFF_PENDING",
+                        c + " control(s) and " + t + " test(s) are concluded but not yet signed off by a reviewer.",
+                        HttpStatus.UNPROCESSABLE_ENTITY);
+        }
 
         e.setStatus(AuditEngagement.Status.DRAFT_REPORT);
         e.setSubmittedAt(LocalDateTime.now());
@@ -2261,5 +2335,9 @@ public class AuditEngagementController {
         log.info("[AUDIT-PROJ-INST] Executive sign-off | instanceId={} | outcome={} | by={}",
                 id, p.getProgrammeOutcome(), ctx.getId());
         return ResponseEntity.ok(ApiResponse.success());
+    }
+
+    private static boolean blank(Object v) {
+        return v == null || v.toString().isBlank();
     }
 }

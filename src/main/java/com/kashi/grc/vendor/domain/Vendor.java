@@ -56,4 +56,47 @@ public class Vendor extends TenantAwareEntity {
     @Column(name = "is_deleted")
     @Builder.Default
     private boolean isDeleted = false;
+
+    // ── Ownership, category and privacy ──────────────────────────────────
+    //
+    // Who inside the organisation answers for this vendor. The business owner
+    // wants the service; the security owner signs off its risk. Both are
+    // organisation-side users of the same tenant (checked on write).
+
+    /** What kind of supplier this is — vendor_category_options. */
+    @Column(name = "category", length = 50)
+    private String category;
+
+    @Column(name = "business_owner_id")
+    private Long businessOwnerId;
+
+    @Column(name = "security_owner_id")
+    private Long securityOwnerId;
+
+    /**
+     * Data processing agreement: NOT_REQUIRED, REQUIRED, SENT, SIGNED.
+     * Defaults to REQUIRED when the vendor touches confidential or restricted
+     * data (see VendorDpa), so "DPA needed" shows without anyone remembering.
+     */
+    @Column(name = "dpa_status", length = 20)
+    private String dpaStatus;
+
+    @Column(name = "dpa_signed_on")
+    private java.time.LocalDate dpaSignedOn;
+
+    /** The vendor's public trust centre — where its SOC 2, ISO and policies live. */
+    @Column(name = "trust_center_url", length = 500)
+    private String trustCenterUrl;
+
+    /** The Vendor Library entry this vendor is (public facts only — see VendorLibraryEntry). */
+    @Column(name = "library_entry_id")
+    private Long libraryEntryId;
+
+    /**
+     * Answers to the organisation's own yes/no risk factors (its rubric's
+     * "factors"), as {"factorKey": true}. Keys no longer in the rubric are
+     * ignored when scoring.
+     */
+    @Column(name = "risk_factors_json", columnDefinition = "TEXT")
+    private String riskFactorsJson;
 }

@@ -69,6 +69,7 @@ public class AuditFieldworkService {
     private final AuditObligationService                    obligationService;
     private final AuditFindingRepository                    findingRepo;
     private final WorkflowRepository                        workflowRepository;
+    private final com.kashi.grc.audit.repository.AuditTestRunRepository testRunRepo;
 
     // @Lazy setter, the same cycle-break AuditFindingEscalationWriter uses:
     // IssueService → WorkflowEngineService → … → AuditTestPolicySnapshotService.
@@ -95,7 +96,18 @@ public class AuditFieldworkService {
         if (raw == null || raw.isBlank()) {
             throw new BusinessException("TEST_RESULT_REQUIRED", "testResult is required");
         }
-        AuditTestInstance.TestResult newResult = AuditTestInstance.TestResult.valueOf(raw);
+        // "Not applicable" buttons send NOT_APPLICABLE (the control-level word);
+        // on a test the same outcome is EXCEPTION. Anything else unknown is a
+        // clear 400, not an IllegalArgumentException.
+        String normalised = raw.trim().toUpperCase(java.util.Locale.ROOT);
+        if (normalised.equals("NOT_APPLICABLE") || normalised.equals("N/A") || normalised.equals("NA")) normalised = "EXCEPTION";
+        AuditTestInstance.TestResult newResult;
+        try {
+            newResult = AuditTestInstance.TestResult.valueOf(normalised);
+        } catch (IllegalArgumentException e) {
+            throw new BusinessException("INVALID_TEST_RESULT",
+                    "Test result must be PASS, FAIL, EXCEPTION (not applicable) or NOT_RUN — got '" + raw + "'");
+        }
         Long id = test.getId();
 
         // Evidence gate. Only PASS is blocked: FAIL and EXCEPTION carry their own
@@ -107,9 +119,14 @@ public class AuditFieldworkService {
         boolean overridden = overrideReason != null && !overrideReason.isBlank();
         if (newResult == AuditTestInstance.TestResult.PASS && !overridden) {
             List<Long> mappedControlIds = ctrlTestMappingRepo.findControlInstanceIdsByTestInstanceId(id);
+            // Live links only — rejected or expired evidence does not count.
+            // Evidence attached to the test's samples / runs counts too (Round 5b).
+            List<Long> runIds = testRunRepo.findByTestInstanceIdOrderByIdAsc(id).stream()
+                    .map(com.kashi.grc.audit.domain.AuditTestRun::getId).toList();
             boolean hasEvidence =
-                    !evidenceLinkRepo.entityIdsWithAnyLink("AUDIT_TEST_INSTANCE", List.of(id)).isEmpty()
-                            || !evidenceLinkRepo.entityIdsWithAnyLink("AUDIT_CONTROL_INSTANCE", mappedControlIds).isEmpty();
+                    !evidenceLinkRepo.entityIdsWithLiveLink("AUDIT_TEST_INSTANCE", List.of(id)).isEmpty()
+                            || !evidenceLinkRepo.entityIdsWithLiveLink("AUDIT_CONTROL_INSTANCE", mappedControlIds).isEmpty()
+                            || !evidenceLinkRepo.entityIdsWithLiveLink("AUDIT_TEST_RUN", runIds).isEmpty();
             if (!hasEvidence) {
                 throw new BusinessException("EVIDENCE_REQUIRED",
                         "Attach a work paper or evidence before passing this test, "
@@ -120,6 +137,11 @@ public class AuditFieldworkService {
             log.warn("[TEST-INSTANCE] Evidence gate overridden | id={} by={} reason={}", id, userId, overrideReason);
         }
 
+        // A new conclusion needs a new review: clear any reviewer sign-off.
+        if (test.getTestResult() != newResult) {
+            test.setReviewedBy(null);
+            test.setReviewedAt(null);
+        }
         test.setTestResult(newResult);
         test.setRunAt(LocalDateTime.now());
         test.setRunByUserId(userId);

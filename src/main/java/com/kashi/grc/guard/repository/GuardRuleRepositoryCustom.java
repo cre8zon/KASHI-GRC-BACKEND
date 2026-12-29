@@ -27,4 +27,17 @@ public interface GuardRuleRepositoryCustom {
      * @return list of matching active rules, never null, may be empty
      */
     List<GuardRule> findActiveRulesForTag(String questionTag, Long tenantId);
+
+    /**
+     * Every rule a tenant can see — global (tenant_id NULL) plus its own —
+     * filtered in the database. The list endpoint used to load every tenant's
+     * rules and filter in Java.
+     */
+    List<GuardRule> findVisibleToTenant(Long tenantId);
+
+    /**
+     * Library question counts per tag, in one grouped query. Replaces one
+     * count query per rule on the list endpoint (test report F-04).
+     */
+    java.util.Map<String, Long> countQuestionsByTag(java.util.Collection<String> tags);
 }

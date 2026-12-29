@@ -39,6 +39,7 @@ public class IssueController {
     private final IssueService                                               issueService;
     private final UtilityService                                             utilityService;
     private final DbRepository                                               dbRepository;
+    private final jakarta.validation.Validator                               beanValidator;
     private final WorkflowEngineService                                      workflowEngineService;
     private final com.kashi.grc.workflow.repository.WorkflowInstanceRepository instanceRepository;
     // ADDED
@@ -57,6 +58,7 @@ public class IssueController {
 
     // ── Create ────────────────────────────────────────────────────────────────
 
+    @ResponseStatus(HttpStatus.CREATED)
     @PostMapping
     @Operation(summary = "Create a new issue — INTERNAL or EXTERNAL type")
     public ResponseEntity<ApiResponse<IssueResponse>> create(
@@ -106,7 +108,7 @@ public class IssueController {
                         "status",     root.get("status")
                 ),
                 i -> {
-                    Map<String, Object> m = new java.util.LinkedHashMap<>();
+                    Map<String, Object> m = new LinkedHashMap<>();
                     m.put("id",             i.getId());
                     m.put("issueRef",       i.getIssueRef());
                     m.put("title",          i.getTitle());
@@ -175,7 +177,7 @@ public class IssueController {
 
     /** See IssueService.requireCanMoveStatus — the step holder, or an override holder. */
     private void requireCanMoveStatus(Long id, com.kashi.grc.usermanagement.domain.User ctx) {
-        java.util.List<String> perms = workflowAccessService.resolvePermissions(ctx);
+        List<String> perms = workflowAccessService.resolvePermissions(ctx);
         boolean override = perms.contains("workflow:step:override") || perms.contains("WORKFLOW_STEP_OVERRIDE");
         issueService.requireCanMoveStatus(id, ctx.getId(), override);
     }
@@ -214,7 +216,13 @@ public class IssueController {
     @Operation(summary = "Automated issue ingestion from external tools (X-Ingest-Token auth)")
     public ResponseEntity<ApiResponse<IssueResponse>> ingest(
             @RequestHeader(value = "X-Ingest-Token", required = false) String token,
-            @Valid @RequestBody IssueIngestRequest req) {
+            @RequestBody(required = false) IssueIngestRequest req) {
+
+        // Token FIRST, body second (test report F-10). With @Valid on the
+        // parameter Spring validated the body before this method ran, so a
+        // caller with no token got 422 and the list of required fields for
+        // some bodies, 401 for others. Validation now happens after the token.
+        String source = req == null ? null : req.getSource();
 
         // Constant-time compare. String.equals returns early on the first differing
         // character, which leaks the shared secret's prefix to anyone able to time
@@ -226,7 +234,7 @@ public class IssueController {
                 ingestToken.getBytes(java.nio.charset.StandardCharsets.UTF_8));
 
         if (!tokenOk) {
-            log.warn("[INGEST] Rejected — invalid or missing X-Ingest-Token from source={}", req.getSource());
+            log.warn("[INGEST] Rejected — invalid or missing X-Ingest-Token from source={}", source);
             return ResponseEntity.status(HttpStatus.UNAUTHORIZED)
                     .body(ApiResponse.error("UNAUTHORIZED", "Invalid or missing X-Ingest-Token"));
         }
@@ -234,10 +242,22 @@ public class IssueController {
         Long tenantId = resolveTenantFromToken(token);
         if (tenantId == null) {
             log.error("[INGEST] Rejected — token does not encode a tenant. Expected " +
-                    "kashi.ingest.token in the form tenant_<id>_<secret>. source={}", req.getSource());
+                    "kashi.ingest.token in the form tenant_<id>_<secret>. source={}", source);
             return ResponseEntity.status(HttpStatus.UNAUTHORIZED)
                     .body(ApiResponse.error("INGEST_TENANT_UNRESOLVED",
                             "Ingest token does not identify a tenant"));
+        }
+        if (req == null) {
+            return ResponseEntity.status(HttpStatus.UNPROCESSABLE_ENTITY)
+                    .body(ApiResponse.error("INVALID_REQUEST", "A request body is required."));
+        }
+        var violations = beanValidator.validate(req);
+        if (!violations.isEmpty()) {
+            String msg = violations.stream()
+                    .map(v -> v.getPropertyPath() + " " + v.getMessage())
+                    .sorted().collect(java.util.stream.Collectors.joining("; "));
+            return ResponseEntity.status(HttpStatus.UNPROCESSABLE_ENTITY)
+                    .body(ApiResponse.error("VALIDATION_FAILED", msg));
         }
         log.info("[INGEST] Received | source={} | externalId={} | tenantId={}",
                 req.getSource(), req.getExternalId(), tenantId);
@@ -537,8 +557,8 @@ public class IssueController {
             @RequestBody Map<String, Object> body) {
 
         Long tenantId = utilityService.getLoggedInDataContext().getTenantId();
-        Long findingId = body.get("findingId") instanceof Number n ? n.longValue()
-                : Long.parseLong(body.get("findingId").toString());
+        // Missing / non-numeric findingId was a 500 (test report F-02); now 422.
+        Long findingId = com.kashi.grc.common.util.RequestBodies.requireLong(body, "findingId");
 
         issueRepository.findById(id)
                 .filter(i -> i.getTenantId().equals(tenantId))

@@ -391,7 +391,7 @@ public class NotificationService {
     /** Detail pages for entity types whose notifications carry no address (the client's fallback routes). */
     private static final Map<String, String> ENTITY_PAGES = Map.ofEntries(
             Map.entry("TASK", "/workflow/tasks/"),
-            Map.entry("VENDOR", "/tprm/vendors/"),
+            Map.entry("VENDOR", "/module/vendor/"),
             Map.entry("ASSESSMENT", "/module/vendor_assessment/"),
             Map.entry("AUDIT_ENGAGEMENT", "/module/audit_engagement/"),
             Map.entry("AUDIT_PROJECT", "/module/audit_project/"),

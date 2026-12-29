@@ -100,6 +100,7 @@ public class UiAdminController {
     // NAVIGATION
     // ══════════════════════════════════════════════════════════════
 
+    @ResponseStatus(HttpStatus.CREATED)
     @PostMapping("/navigation")
     @Operation(summary = "Create a navigation item")
     public ResponseEntity<ApiResponse<Map<String, Object>>> createNav(
@@ -188,6 +189,7 @@ public class UiAdminController {
     // COMPONENTS
     // ══════════════════════════════════════════════════════════════
 
+    @ResponseStatus(HttpStatus.CREATED)
     @PostMapping("/components")
     @Operation(summary = "Register a new UI component (dropdown, badge set, etc.)")
     // Components feed both getForm() (global components) and getScreenConfig()
@@ -269,6 +271,7 @@ public class UiAdminController {
     // OPTIONS
     // ══════════════════════════════════════════════════════════════
 
+    @ResponseStatus(HttpStatus.CREATED)
     @PostMapping("/options")
     @Operation(summary = "Add an option to a component (e.g. add 'CRITICAL' to risk_classification)")
     @Caching(evict = {
@@ -347,6 +350,7 @@ public class UiAdminController {
     // LAYOUTS
     // ══════════════════════════════════════════════════════════════
 
+    @ResponseStatus(HttpStatus.CREATED)
     @PostMapping("/layouts")
     @Operation(summary = "Create a table layout (column definitions for a screen)")
     @CacheEvict(cacheNames = CacheNames.UI_SCREEN, allEntries = true)
@@ -440,6 +444,7 @@ public class UiAdminController {
     // FORMS
     // ══════════════════════════════════════════════════════════════
 
+    @ResponseStatus(HttpStatus.CREATED)
     @PostMapping("/forms")
     @Operation(summary = "Create a dynamic form definition")
     @CacheEvict(cacheNames = CacheNames.UI_FORM, allEntries = true)
@@ -552,6 +557,7 @@ public class UiAdminController {
     // FORM FIELDS
     // ══════════════════════════════════════════════════════════════
 
+    @ResponseStatus(HttpStatus.CREATED)
     @PostMapping("/form-fields")
     @Operation(summary = "Add a field to a form")
     @CacheEvict(cacheNames = CacheNames.UI_FORM, allEntries = true)
@@ -641,6 +647,7 @@ public class UiAdminController {
     // ACTIONS
     // ══════════════════════════════════════════════════════════════
 
+    @ResponseStatus(HttpStatus.CREATED)
     @PostMapping("/actions")
     @Operation(summary = "Add an action button to a screen")
     @CacheEvict(cacheNames = {CacheNames.UI_ACTIONS, CacheNames.UI_SCREEN}, allEntries = true)
@@ -751,6 +758,7 @@ public class UiAdminController {
     // DASHBOARD WIDGETS
     // ══════════════════════════════════════════════════════════════
 
+    @ResponseStatus(HttpStatus.CREATED)
     @PostMapping("/widgets")
     @Operation(summary = "Add a dashboard widget")
     @CacheEvict(cacheNames = CacheNames.UI_DASHBOARD, allEntries = true)
@@ -844,6 +852,7 @@ public class UiAdminController {
     // FEATURE FLAGS
     // ══════════════════════════════════════════════════════════════
 
+    @ResponseStatus(HttpStatus.CREATED)
     @PostMapping("/flags")
     @Operation(summary = "Create a feature flag")
     public ResponseEntity<ApiResponse<Map<String, Object>>> createFlag(
@@ -940,6 +949,7 @@ public class UiAdminController {
     // BRANDING
     // ══════════════════════════════════════════════════════════════
 
+    @ResponseStatus(HttpStatus.CREATED)
     @PostMapping("/branding")
     @Operation(summary = "Set branding for the current tenant")
     public ResponseEntity<ApiResponse<Map<String, Object>>> createBranding(
